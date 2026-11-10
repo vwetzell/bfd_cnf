@@ -522,3 +522,120 @@ def test_sync_chart_constants_follows_a_grafted_chart():
     assert not np.allclose(unwrap(synced.u_mean), unwrap(orig.u_mean))
     assert np.allclose(unwrap(synced.u_mean), want[0], atol=1e-5)
     assert np.allclose(unwrap(synced.u_white), want[1], atol=1e-5)
+
+
+def test_shear_bound():
+    """`--shear-bound 1`: past the training box the coefficients are flat, the chart-unit radial
+    e-response is the constant A~/(E_MAX e_scale) out to the chart edge, symmetry is intact, and
+    build_flow/sync_chart_constants carry the box (the default build has no box leaves at all)."""
+    import bulk
+    import shear
+    from paramax import unwrap
+    from models.bijections import E_MAX, spin2_bound
+    from models.shear import _invariants
+
+    box = (-0.5 * jnp.ones(4), 0.5 * jnp.ones(4))
+    lay = ShearResponse(jr.key(1), e_scale=E_SCALE, u_box=box)
+    assert lay.bound and not LAYER.bound
+
+    def at(r):   # Z's spin-0 slots, physical |e| = r along Z's own direction
+        u = jnp.array([Z[3], Z[4]]) / jnp.hypot(Z[3], Z[4])
+        w = jnp.stack(spin2_bound(r * u[0], r * u[1])) / E_SCALE
+        return Z.at[3:].set(w), u
+
+    rad = []
+    for r in (0.9, 0.94, E_MAX * (1 - 1e-6)):
+        z, u = at(r)
+        assert jnp.allclose(lay.coeffs(*_invariants(z)[:4]), lay.coeffs(*_invariants(at(0.9)[0])[:4]))
+        Q = lay.response_tensors(z)[0]
+        rad.append(float(u @ (Q[3:] @ u)))      # g along e, response projected on e: radial
+        assert np.isfinite(rad[-1])
+    assert np.allclose(rad, rad[0], rtol=1e-6), rad
+
+    for phi in np.linspace(0.0, np.pi, 5):      # equivariance survives the clamp and the radial zero
+        zr, gr = _rot(Z, G, phi)
+        assert jnp.max(jnp.abs(lay.unshear(zr, gr) - _rot(lay.unshear(Z, G), G, phi)[0])) < 1e-12
+
+    m = np.abs(np.random.default_rng(0).normal(size=(2000, 5))) + 1.0
+    m[:, 1], m[:, 4] = m[:, 0] * 3.0, m[:, 0] * 15.0
+    assert shear._shear_layer(bulk.build_flow(jr.key(0), m, layers=2, shear=True)).coeffs.u_lo is None
+    flow = bulk.build_flow(jr.key(0), m, layers=2, shear=True, shear_bound=1)
+    co = shear._shear_layer(flow).coeffs
+    _, _, lo, hi = bulk.coeff_stats(bulk.to_coords(m))
+    assert np.allclose(unwrap(co.u_lo), lo, atol=1e-5) and np.allclose(unwrap(co.u_hi), hi, atol=1e-5)
+    synced = shear._shear_layer(bulk.sync_chart_constants(flow, m_train=m)).coeffs
+    assert np.allclose(unwrap(synced.u_hi), hi, atol=1e-5)
+
+
+def test_shear_split():
+    """`--shear-split 1`: R's coefficients come from `net_r` alone and Q's from `net` alone, so the stop-gradient shear.py
+    puts on `net` inside the R term leaves no path from the R target to Q; equivariance intact; build_flow carries it."""
+    import equinox as eqx
+    import bulk
+
+    lay = ShearResponse(jr.key(1), e_scale=E_SCALE, split_qr=True)
+    assert LAYER.coeffs.net_r is None and lay.coeffs.net_r is not None
+    bump = lambda net: eqx.tree_at(lambda n: n.layers[-1].bias, net, net.layers[-1].bias + 0.3)
+    Q0, R0 = lay.response_tensors(Z)
+    Qr, Rr = eqx.tree_at(lambda l: l.coeffs.net_r, lay, bump(lay.coeffs.net_r)).response_tensors(Z)
+    Qq, Rq = eqx.tree_at(lambda l: l.coeffs.net, lay, bump(lay.coeffs.net)).response_tensors(Z)
+    assert jnp.allclose(Qr, Q0, atol=0) and not jnp.allclose(Rr, R0)    # net_r moves R only
+    assert not jnp.allclose(Qq, Q0) and jnp.allclose(Rq, R0, atol=0)    # net moves Q only (its R outputs are dropped)
+    for phi in np.linspace(0.0, np.pi, 5):
+        zr, gr = _rot(Z, G, phi)
+        assert jnp.max(jnp.abs(lay.unshear(zr, gr) - _rot(lay.unshear(Z, G), G, phi)[0])) < 1e-12
+    m = np.abs(np.random.default_rng(0).normal(size=(2000, 5))) + 1.0
+    m[:, 1], m[:, 4] = m[:, 0] * 3.0, m[:, 0] * 15.0
+    fl = bulk.build_flow(jr.key(0), m, shear=True, shear_split=1)
+    sh = [b for b in fl.bijection.bijection.bijections if isinstance(b, ShearResponse)][0]
+    assert sh.coeffs.net_r is not None
+
+
+def test_shear_edge0():
+    """`--shear-edge0 1` (2026-11-06): the point-source taper s multiplies only the e-independent terms (spin-2 A, spin-0 c2).
+    At the ceiling with e = 0 every response vanishes; below it, A-only coefficients give the old tensors and the
+    e-proportional terms are the old ones divided by s; equivariance intact; build_flow carries the flag."""
+    import equinox as eqx
+    import bulk
+    from paramax import unwrap
+    from models.bijections import POINT_SOURCE
+    from models.shear import _edge_factor, project_to_physics
+
+    lay = ShearResponse(jr.key(1), e_scale=E_SCALE, edge0=True)
+    assert lay.edge0 and not LAYER.edge0
+    loc, scale = unwrap(lay.chart_loc), unwrap(lay.chart_scale)
+    args = (jnp.zeros(2), E_SCALE, loc, scale)
+    z_ceil = Z.at[1].set((POINT_SOURCE - loc[1]) / scale[1]).at[3:].set(0.0)   # ratio = ceiling, e = 0
+    co = jr.normal(jr.key(2), (14,))
+    for t in project_to_physics(co, z_ceil, *args, edge0=True):
+        assert jnp.max(jnp.abs(t)) < 1e-12
+    z = Z.at[1].set((0.8 * POINT_SOURCE - loc[1]) / scale[1])   # s = 0.2
+    s = float(_edge_factor(z, loc, scale))
+    assert abs(s - 0.2) < 1e-9
+    only = lambda idx: jnp.zeros(14).at[jnp.array(idx)].set(co[jnp.array(idx)])
+    for idx, ratio in (([9], 1.0), ([10, 11, 12, 13], 1.0 / s), ([0, 3, 6, 2, 5, 8], 1.0 / s)):   # A; B mu nu rho; c1, c3
+        new = project_to_physics(only(idx), z, *args, edge0=True)
+        old = project_to_physics(only(idx), z, *args, edge0=False)
+        for a, b in zip(new, old):
+            assert jnp.allclose(a, b * ratio, rtol=1e-10, atol=1e-12), idx
+    new = project_to_physics(only([1, 4, 7]), z, *args, edge0=True)    # c2 (the |g|^2 spin-0 term): tapered, as before
+    old = project_to_physics(only([1, 4, 7]), z, *args, edge0=False)
+    assert all(jnp.allclose(a, b, rtol=1e-10, atol=1e-12) for a, b in zip(new, old))
+    for phi in np.linspace(0.0, np.pi, 5):
+        zr, gr = _rot(Z, G, phi)
+        assert jnp.max(jnp.abs(lay.unshear(zr, gr) - _rot(lay.unshear(Z, G), G, phi)[0])) < 1e-12
+    m = np.abs(np.random.default_rng(0).normal(size=(2000, 5))) + 1.0
+    m[:, 1], m[:, 4] = m[:, 0] * 3.0, m[:, 0] * 15.0
+    fl = bulk.build_flow(jr.key(0), m, shear=True, shear_edge0=1)
+    sh = [b for b in fl.bijection.bijection.bijections if isinstance(b, ShearResponse)][0]
+    assert sh.edge0 == 1
+    assert "shear_edge0" in bulk.NET_FLAGS
+    # edge0 = 2: no taper at all -- every term is the old one divided by s, and nothing is forced to 0 at the ceiling
+    for a, b in zip(project_to_physics(co, z, *args, edge0=2), project_to_physics(co, z, *args, edge0=0)):
+        assert jnp.allclose(a, b / s, rtol=1e-10, atol=1e-12)
+    zc = Z.at[1].set((POINT_SOURCE - loc[1]) / scale[1])          # at the ceiling, e != 0
+    assert jnp.max(jnp.abs(project_to_physics(co, zc, *args, edge0=2)[0])) > 1e-3
+    lay2 = ShearResponse(jr.key(1), e_scale=E_SCALE, edge0=2)
+    for phi in np.linspace(0.0, np.pi, 5):
+        zr, gr = _rot(Z, G, phi)
+        assert jnp.max(jnp.abs(lay2.unshear(zr, gr) - _rot(lay2.unshear(Z, G), G, phi)[0])) < 1e-12

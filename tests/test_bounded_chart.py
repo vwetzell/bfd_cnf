@@ -170,3 +170,27 @@ def test_point_source_constants_match_the_weight_function():
     ps_mc = (W * kr2 ** 2).sum() / (W * kr2).sum()
     assert abs(ps / POINT_SOURCE - 1) < 1e-4, (ps, POINT_SOURCE)
     assert abs(ps_mc / POINT_SOURCE_MC - 1) < 1e-4, (ps_mc, POINT_SOURCE_MC)
+
+
+def test_point_source_stamped_and_checked(tmp_path):
+    """2026-11-06: catalogs carry PSRC/PSRC_MC from imsims' point_source_ceilings (the weight in use), flows carry them
+    in their sidecar, and check_point_source refuses a mismatch with the process's chart constants."""
+    import json
+
+    import bulk
+    from models.bijections import check_point_source
+
+    sys.path.insert(0, "../bfd_cnf_imsims")
+    from imsims import sim
+    ps, ps_mc = sim.point_source_ceilings()
+    assert abs(ps / POINT_SOURCE - 1) < 1e-6 and abs(ps_mc / POINT_SOURCE_MC - 1) < 1e-6, (ps, ps_mc)
+    check_point_source((ps, ps_mc), "imsims")                       # passes
+    with pytest.raises(ValueError, match="BFD_POINT_SOURCE=3.692575"):
+        check_point_source((3.692575, 6.662089), "old-window catalog")
+    path = str(tmp_path / "f.eqx")
+    bulk.save_net_kw(path, {"shear_split": 1})
+    assert json.load(open(path + ".json"))["point_source"] == [POINT_SOURCE, POINT_SOURCE_MC]
+    assert bulk.net_kw(path) == {"shear_split": 1}                  # the constants are checked, not passed to build_flow
+    json.dump({"point_source": [3.692575, 6.662089]}, open(path + ".json", "w"))
+    with pytest.raises(ValueError):
+        bulk.net_kw(path)

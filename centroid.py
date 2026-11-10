@@ -54,6 +54,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from functools import partial
 from pathlib import Path
@@ -72,7 +73,7 @@ from paramax import unwrap
 
 import bulk
 import shear
-from models.bijections import CentroidShearAdapter, SigmaXBlockLayer, _bound_coeff_input
+from models.bijections import CentroidShearAdapter, CoeffNet, SigmaXBlockLayer, _bound_coeff_input, check_point_source
 from models.centroid import dm_dsigma
 
 # The copy-weight convention lives in imsims and must not be duplicated here: it
@@ -90,6 +91,7 @@ MOMENT_LABELS = ["Mf", "Mr", "M1", "M2", "Mc"]
 
 def load_copies(path):
     """Read an `imsims.copies` catalog -> (copies, galaxies)."""
+    check_point_source(shear.catalog_point_source(path, "COPIES"), path)
     with fitsio.FITS(path) as f:
         return f["COPIES"].read(), f["GALAXIES"].read()
 
@@ -668,6 +670,19 @@ def _shear_idx(flow):
     raise ValueError("no ShearResponse in this flow")
 
 
+def _order2_split_opt(opt, params):
+    """--adapter-order2: give the adapter's net2 its own copy of `opt` (so its own clip_by_global_norm).  One global-norm
+    clip over everything let net2's (g_resp2) gradient rescale the first-order nets' update batch by batch -- a
+    correlated reweighting of the first-order fit that the stop-gradient decoupling cannot see (RESULTS 5.21, A2s2
+    transport +0.4).  Adam is per-leaf, so the first-order nets then follow exactly the optimizer they would without
+    net2.  `params` = (flow, heads) as partitioned for training; `opt` unchanged when there is no net2."""
+    if getattr(_adapter_layer(params[0]), "net2", None) is None:
+        return opt
+    lab = jax.tree.map(lambda _: "main", params)
+    lab = eqx.tree_at(lambda p: _adapter_layer(p[0]).net2, lab, replace_fn=lambda t: jax.tree.map(lambda _: "o2", t))
+    return optax.multi_transform({"main": opt, "o2": opt}, lab)
+
+
 def _adapter_layer(flow):
     """The CentroidShearAdapter inside the built flow, or `None` if
     `--adapter` was not used -- unlike `_sigmax_layer`/`_shear_layer`, this
@@ -676,6 +691,23 @@ def _adapter_layer(flow):
         if isinstance(b, CentroidShearAdapter):
             return b
     return None
+
+
+ADAPTER_ONLY = False   # set by --adapter-only
+RESP_SG_TRI = False    # set by --resp-sg-tri
+IMPLICIT_PEN = 0.0     # set by --implicit-pen (2026-11-09): decouple placement from response
+RESP_AT_FLOW = False   # set by --resp-at-flow (2026-11-09): response targets converted to z at the flow's copy mean
+
+
+def _sg_tri(layer):
+    """`layer` with its spin0_tri nets (net_t0/1/2) stop-gradiented: used in the g_resp term only, so those position
+    shifts are fitted by the g = 0 copy-mean regression alone and the response is carried by the adapter (2026-11-09,
+    FINAL_VALIDATION_RESULTS.md "shared spin-0 structure": with both free, the adapter learned a wrong-way mid-flux
+    correction).  A no-op without spin0_tri or without --resp-sg-tri."""
+    if not RESP_SG_TRI or getattr(layer, "net_t0", None) is None:
+        return layer
+    sg = lambda n: jax.tree.map(lambda a: jax.lax.stop_gradient(a) if eqx.is_array(a) else a, n)
+    return eqx.tree_at(lambda l: (l.net_t0, l.net_t1, l.net_t2), layer, (sg(layer.net_t0), sg(layer.net_t1), sg(layer.net_t2)))
 
 
 def _sigmax_trainable(flow):
@@ -692,9 +724,14 @@ def _sigmax_trainable(flow):
     small conditional signal this layer is supposed to carry.
     """
     spec = jax.tree.map(lambda _: False, flow)
+    if ADAPTER_ONLY:   # 2026-11-09 diagnostic (--adapter-only): Sigma_X layer frozen, only the adapter trains
+        assert _adapter_layer(flow) is not None, "--adapter-only needs --adapter"
+        return eqx.tree_at(lambda f: _adapter_layer(f), spec, replace=jax.tree.map(eqx.is_inexact_array, _adapter_layer(flow)))
     layer_spec = eqx.tree_at(lambda l: l.net_K,
                              jax.tree.map(eqx.is_inexact_array, _sigmax_layer(flow)),
                              replace_fn=lambda n: jax.tree.map(lambda _: False, n))
+    if _sigmax_layer(flow).vel is not None:   # the cancellation's shear snapshot is frozen (the shear stage is)
+        layer_spec = eqx.tree_at(lambda l: l.vel, layer_spec, replace_fn=lambda n: jax.tree.map(lambda _: False, n))
     spec = eqx.tree_at(lambda f: _sigmax_layer(f), spec, replace=layer_spec)
     adapter = _adapter_layer(flow)
     if adapter is not None:
@@ -789,6 +826,9 @@ def sigmax_dm_dsigma(layer, m, full_cond, chart):
     return chart.inverse(z2) - m
 
 
+ORDER2_SUB = int(os.environ.get("BFD_ORDER2_SUB", 2048))   # rows per batch for `--adapter-order2`'s g_resp2 slots
+
+
 def _sigmax_inverse_decoupled(layer, y, condition):
     """Same algebra as `SigmaXBlockLayer.inverse_and_log_det`, except `kappa`
     (net_size's output) is stop-gradiented before it multiplies into the
@@ -853,10 +893,70 @@ def mdd_points(r, A):
     return -jnp.sum(r * atr, 1) / (B - 3) + at / (B * (B - 1)) * jnp.sum(r * rmr, 1) / (B - 1)
 
 
+_TRIL5 = np.tril_indices(5)
+
+
+class RespCov(eqx.Module):
+    """TRAINING-ONLY head for `g_resp_gls`: Cholesky factor L(z, Sigma_X) of the conditional PRECISION of the g_resp
+    residual (z-space d+ - d-, 5 slots) given the template's chart coordinates and the grid point's Sigma_X features --
+    a smooth function, no binning.  The response term becomes the Gaussian likelihood of the label given (z, Sigma_X),
+    so the adapter's response is fit by generalised least squares (the efficient estimator of the same conditional
+    mean) instead of per-slot target-std normalisation (FINAL_VALIDATION_RESULTS 5.17: the shear stage's equal
+    weighting was its seed scatter).  Starts at that normalisation (last layer zeroed): the loss at init is the old one
+    plus a constant.  Not part of the saved flow."""
+    net: CoeffNet
+    d0: tuple = eqx.field(static=True)
+
+    def __init__(self, key, scale):
+        net = CoeffNet(key, 8, len(_TRIL5[0]), 64, 2, jax.nn.silu)
+        self.net = eqx.tree_at(lambda n: (n.layers[-1].weight, n.layers[-1].bias), net,
+                               (jnp.zeros_like(net.layers[-1].weight), jnp.zeros_like(net.layers[-1].bias)))
+        self.d0 = tuple(float(x) for x in -np.log(np.asarray(scale, np.float64)))
+
+    def __call__(self, z, sx):
+        """(n, 5) chart z, (n, 3) Sigma_X features -> L (n, 5, 5) lower triangular, positive diagonal; sum log diag."""
+        x = jax.vmap(self.net)(jnp.concatenate([z, sx], -1))
+        L = jnp.zeros((z.shape[0], 5, 5)).at[:, _TRIL5[0], _TRIL5[1]].set(x)
+        dg = jnp.exp(jnp.diagonal(L, axis1=1, axis2=2) + jnp.asarray(self.d0))
+        return L.at[:, jnp.arange(5), jnp.arange(5)].set(dg), jnp.sum(jnp.log(dg), -1)
+
+
+def fit_cov_head(head, z, sx, d, key, steps=4000, batch=8192, lr=3e-3, label=""):
+    """Mean-free fit of a `RespCov` head to nearest-neighbour label differences d = y_i - y_nn(i) (n, 5), whose
+    expected outer product is 2 Cov[y | z] plus the conditional mean's change between neighbours (Rice / Gasser
+    difference estimator): the Gaussian likelihood of d / sqrt 2.  No model of the mean enters, so the covariance
+    cannot absorb a mean misfit (the joint-fit pathology, FINAL_VALIDATION_RESULTS 5.17).  Last 10% held out."""
+    n = len(d)
+    nt = int(0.9 * n)
+    z, sx, d = (jnp.asarray(a, jnp.float32) for a in (z, sx, d / np.sqrt(2.0)))
+    params, static = eqx.partition(head, eqx.is_inexact_array)
+    opt = optax.adam(optax.cosine_decay_schedule(lr, steps))
+    st = opt.init(params)
+
+    def nll(p, ix):
+        L, ld = eqx.combine(p, static)(z[ix], sx[ix])
+        return jnp.sum(jnp.einsum("nji,nj->ni", L, d[ix]) ** 2, -1), ld
+
+    @eqx.filter_jit
+    def run(p, st, k):
+        def one(c, kk):
+            p, st = c
+            ix = jr.randint(kk, (batch,), 0, nt)
+            l, g = eqx.filter_value_and_grad(lambda pp: jnp.mean(nll(pp, ix)[0] - 2.0 * nll(pp, ix)[1]))(p)
+            up, st = opt.update(g, st, p)
+            return (eqx.apply_updates(p, up), st), l
+        return jax.lax.scan(one, (p, st), jr.split(k, steps))
+    (params, _), losses = run(params, st, key)
+    q, _ = nll(params, jnp.arange(nt, n))
+    print(f"  {label} covariance head: {n} neighbour pairs, held-out quadratic per slot {float(jnp.mean(q)) / 5:.3f} "
+          f"(calibrated = 1), final loss {float(losses[-1]):.3f}", flush=True)
+    return eqx.combine(params, static)
+
+
 def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
                  extra_scales=None, decouple_kappa=False, g0=(0.0, 0.0),
                  converge=False, check_every=5000, g_resp=None, g_resp_weight=1.0, resp_mdd=None,
-                 ckpt=None, tail_steps=0):
+                 ckpt=None, tail_steps=0, g_resp2_weight=0.0, mixed=False, g_resp_cv=None, g_resp_gls=False):
     """Fit `SigmaXBlockLayer`'s five (now six) coefficient nets by SUPERVISED
     regression against `imsims.copies`' own weighted copy mean, directly in
     the CHART's z-space -- not plain NLL, and not `relative_channels`'
@@ -934,6 +1034,12 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
     `--g-resp-grid` builds this; the plain 2-D form above is unchanged and
     numerically identical to before.
 
+    `g_resp2_weight` (2026-10-26, needs the grid form of `g_resp`): also supervise the chain's SECOND order,
+    z(+H) + z(-H) - 2 z(0) against chart(m_plus) + chart(m_minus) - 2 chart(m0 + truth_i), the same lensed copy
+    means plus each grid point's own g = 0 copy mean.  Without it the O(g^2) of the spin-0 moments is free and
+    moves with the first-order targets: -18% at Mf 2200-3000 after dropping --noise-g (FLOW_STRUCTURE_DERIVATION
+    12.15).  Appended to the response residual as five more slots, normalised by their own std / sqrt(weight).
+
     `resp_mdd = (weight, w)` (2026-10-12, needs `g_resp`): adds `weight` x a
     CONDITIONAL-MEAN penalty on the same normalised response residual r_i
     the g_resp term squares per galaxy: the U-statistic martingale
@@ -946,6 +1052,32 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
     ~1e-3 coherent errors; this term sees only the coherent part.  `w` (per
     galaxy, mean 1) is an inverse residual-noise weight: any weight that is a
     function of the template leaves the target E[r|z] = 0 unchanged.
+
+    `mixed` (2026-10-29): every galaxy in a batch draws its OWN grid point (uniform over the grid), instead of
+    one grid point per step.  Same objective in expectation (the uniform mixture over the grid), without the
+    between-grid-point gradient noise that walks the response along directions the loss barely constrains
+    (seed-to-seed ~1e-3 coherent response errors, FINAL_VALIDATION_RESULTS.md 5.4-5.5).  The MDD distance then
+    includes each galaxy's Sigma_X as (log scale, e1, e2), each standardised over the grid, so it tests
+    E[r | z, Sigma_X] = 0 rather than letting errors at different Sigma_X cancel.
+
+    `g_resp_cv = (m_plus_t, m_minus_t)` (2026-10-30, needs `g_resp`): raw (n, 5) moments of each TEMPLATE moved along
+    the shear stage's own per-template target path, m0 +/- H (dm_dg + noise-G term) + H^2/2 d2m_dg2 at g1 = +/-H.  The
+    response term then feeds the adapter -> centroid inverse with these instead of the frozen shear layer's lensed
+    point.  ~99% of the label's scatter given z is the template's own dm_dg scatter (dev/label_noise.py: R_copy - D
+    leaves 1.3% of the e1 label variance), which the shear stage has already averaged; this control variate removes it
+    from the residual, so the adapter regresses only the convolution's own response.  Optimum: unchanged up to the
+    shear stage's misfit to its own target (no longer compensated here).
+
+    `g_resp_gls` (2026-10-31, needs `g_resp`, not `g_resp2_weight`): BOTH regression terms -- the g = 0 dz map and
+    the g_resp response -- as Gaussian likelihoods of their labels with learned conditional covariances (one `RespCov`
+    each, training-only), |L^T r|^2 - log det(L L^T) per galaxy, instead of per-slot-std MSEs: generalised least
+    squares for the same conditional means, i.e. a joint maximum likelihood of both labels.  Both, not one: with the
+    response term alone as a likelihood its weight rose ~100x (calibrated quadratic ~5 per galaxy vs the old normalised
+    0.03) and the shared layer gave up the g = 0 map (ellipticity response 0.889, local bdg2w G4resp).  The heads are
+    NOT fitted jointly with the mean (that absorbed the mean misfit: g = 0 spin-0 shifts 10% low, G4joint): they are
+    fitted BEFORE training to nearest-neighbour label differences in z (`fit_cov_head`, mean-free) and frozen.  Labels:
+    the dz targets, and the response target minus the template's own control-variate displacement (cv+ - cv-), the
+    part the CV regression cannot predict; 16 grid points (base + 15 drawn), 60k templates each.  Needs `g_resp_cv`.
     """
     grid = [(sigma_x, truth, g0)] + [
         e if len(e) == 3 else (e[0], e[1], g0) for e in (extra_scales or [])
@@ -977,11 +1109,20 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
     # condition triple `resp_resid` needs -- factored out so the grid case
     # below can build one per grid point's OWN sigma_x instead of closing
     # over a single fixed one.
+    # (5,) -> (7,) conditions, or per galaxy (n, 5) -> (n, 7) with `mixed`.
     _resp_cond = lambda sx_vec, h: [
-        jnp.concatenate([jnp.array([s_, 0.0], jnp.float32), sx_vec]) for s_ in (h, -h, 0.0)]
+        jnp.concatenate([jnp.broadcast_to(jnp.array([s_, 0.0], jnp.float32), sx_vec.shape[:-1] + (2,)), sx_vec], -1)
+        for s_ in (h, -h, 0.0)]
+    # Sigma_X features for the mixed-batch MDD distance: (log scale, e1, e2), standardised over the grid.
+    _sx = np.asarray([np.asarray(sx, np.float64) for sx, _, _ in grid])
+    _tr = _sx[:, 0] + _sx[:, 2]
+    sx_feat = np.stack([0.5 * np.log(_sx[:, 0] * _sx[:, 2] - _sx[:, 1] ** 2),
+                        (_sx[:, 0] - _sx[:, 2]) / _tr, 2 * _sx[:, 1] / _tr], 1)
+    sx_feat = jnp.asarray((sx_feat - sx_feat.mean(0)) / np.maximum(sx_feat.std(0), 1e-12), jnp.float32)
 
     grid_resp = False
     dr_true = None
+    dr_host = None
     if g_resp is not None:
         H, mp_, mm_ = g_resp
         mp_np = np.asarray(mp_)
@@ -991,36 +1132,98 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
             assert mp_np.shape[0] == len(grid), (
                 f"g_resp grid has {mp_np.shape[0]} points, expected {len(grid)} "
                 "(base + extra_scales, same order)")
-            dr_np = np.empty(mp_np.shape, np.float32)
+            dr_np = np.empty(mp_np.shape[:2] + (10 if g_resp2_weight else 5,), np.float32)
+            assert not RESP_AT_FLOW or g_resp2_weight, "--resp-at-flow stores (m+ - mc, m- - mc): needs --g-resp2-weight"
+            dr_std = []
             for i in range(len(grid)):
-                dr_np[i] = tf(mp_np[i]) - tf(mm_np[i])
+                zp_i, zm_i = tf(mp_np[i]), tf(mm_np[i])
+                dr_np[i, :, :5] = zp_i - zm_i
+                if g_resp2_weight:   # z(m0 + truth_i) = z + dz_true_j[i]: this grid point's g = 0 copy mean
+                    assert not np.any(np.asarray(grid[i][2])), "g_resp2 needs every grid point at g = 0"
+                    dr_np[i, :, 5:] = zp_i + zm_i - 2 * (z + np.asarray(dz_true_j[i]))
+                dr_std.append(np.std(dr_np[i], axis=0))
+                if RESP_AT_FLOW:   # moment-space displacements from this grid point's label copy mean; z-space per step
+                    mc_i = m0 + np.asarray(grid[i][1])
+                    dr_np[i, :, :5], dr_np[i, :, 5:] = mp_np[i] - mc_i, mm_np[i] - mc_i
             # Same convention as `scales` above: one shared normalisation,
             # averaged over grid points rather than computed from the pooled
             # (and therefore grid-point-conflated) stack.  On host: eager
             # per-point slicing on device copied the whole grid (GPU OOM at 403 points).
-            dr_scale = jnp.asarray(np.mean([np.std(d, axis=0) for d in dr_np], axis=0))
-            dr_true = jnp.asarray(dr_np)
+            dr_scale = np.mean(dr_std, axis=0)
+            if g_resp2_weight:
+                dr_scale[5:] /= np.sqrt(g_resp2_weight)
+                print("g_resp2 targets (z-space d+ + d- - 2 d0): " +
+                      "  ".join(f"z{i} rms {float(dr_scale[5 + i]) * np.sqrt(g_resp2_weight):.3e}" for i in range(5)) +
+                      f"  (weight {g_resp2_weight})")
+            dr_scale = jnp.asarray(dr_scale)
+            # 2026-11-05: with --g-resp2-weight the (grid, n, 10) targets reach 5.4 GiB at 400 grid points -- past a
+            # 16 GB GPU next to the training step.  Above 2 GiB (or BFD_HOST_RESP=1) they stay on the host and each
+            # chunk gathers its own (n, batch, 10) slice (`run_chunk`'s `dr_b_host`); BFD_HOST_RESP=0 forces the device.
+            hr = os.environ.get("BFD_HOST_RESP", "auto")
+            dr_host = dr_np if (hr == "1" or (hr == "auto" and dr_np.nbytes > 2 ** 31)) else None
+            dr_true = dr_np if dr_host is not None else jnp.asarray(dr_np)
+            if dr_host is not None:
+                print(f"g_resp targets kept on the host ({dr_np.nbytes / 2 ** 30:.2f} GiB), gathered per chunk", flush=True)
             del dr_np
             print("g_resp targets (z-space d+ - d-): " +
                   "  ".join(f"z{i} rms {float(dr_scale[i]):.3e}" for i in range(5)) +
                   f"  ({len(grid)} grid points)")
         else:
+            assert not g_resp2_weight, "g_resp2_weight needs the grid form of g_resp (--g-resp-grid)"
             dr_true = jnp.asarray(tf(mp_) - tf(mm_), jnp.float32)
             dr_scale = jnp.std(dr_true, axis=0)
             c_pm = _resp_cond(jnp.asarray(sigma_x, jnp.float32), H)
             print("g_resp targets (z-space d+ - d-): " +
                   "  ".join(f"z{i} rms {float(dr_scale[i]):.3e}" for i in range(5)))
 
-    def resp_resid(layer, sh, inv, zb, dtrue, c_pm_):
+    def at_flow(model, z_f, delta):
+        """--resp-at-flow: the label displacements delta = (m+ - mc, m- - mc) (moments) as z-space targets around the
+        flow's own g = 0 copy mean z_f (stop-gradient) instead of the label's mc.  The label is a moment-space response;
+        converting it at mc and comparing at z_f carried the copy-mean POSITION error into M+ (faint large galaxies,
+        FINAL_VALIDATION_RESULTS.md "Analytic response cancellation")."""
+        ch = _chart(model)
+        m_f = jax.vmap(ch.inverse)(jax.lax.stop_gradient(z_f))
+        t = jax.vmap(ch.transform)
+        zp, zm, z0 = t(m_f + delta[:, :5]), t(m_f + delta[:, 5:]), t(m_f)
+        return jnp.concatenate([zp - zm, zp + zm - 2 * z0], axis=-1)
+
+    def resp_resid(layer, sh, inv, zb, dtrue, c_pm_, ypm=None, order2=None):
         """per galaxy (n, 5): the normalised response misfit per z-slot.
         `inv` is the GENERATIVE centroid step; with `--adapter` callers pass
         the composed `adapter.inverse -> layer.inverse` (see `_gen_inv`), not
-        the bare centroid inverse `step`'s own dz-regression term uses."""
-        u = jax.vmap(lambda zz: sh.transform(zz, c_pm_[2]))(zb)
-        zp = [jax.vmap(lambda uu: inv(sh.inverse(uu, c), c))(u) for c in c_pm_[:2]]
-        return (zp[0] - zp[1] - dtrue) / dr_scale
+        the bare centroid inverse `step`'s own dz-regression term uses.
+        `ypm`: (y_plus, y_minus), the templates' own lensed points in z (`g_resp_cv`), replacing the shear layer's.
+        `order2`: (sh, inv) of the chain with every leaf stop-gradiented except the adapter's `net2`, used for the
+        symmetric (second-order) slots only, so the second-order labels cannot move the first order (`_order2_chain`)."""
+        cs = [jnp.broadcast_to(c, (zb.shape[0], c.shape[-1])) for c in c_pm_]    # shared or per galaxy
+        u = jax.vmap(sh.transform)(zb, cs[2])
+        if ypm is None:
+            zp = [jax.vmap(lambda uu, cc: inv(sh.inverse(uu, cc), cc))(u, c) for c in cs[:2]]
+        else:
+            zp = [jax.vmap(inv)(y, c) for y, c in zip(ypm, cs[:2])]
+        d = zp[0] - zp[1]
+        if g_resp2_weight:
+            if order2 is not None:   # (sh2, inv2): the chain with only the adapter's net2 live (`--adapter-order2`)
+                # on the first k rows only (a random subset: the batch rows are random draws), scaled by sqrt(n/k) so
+                # the batch mean of the squared residual stays unbiased; 3 extra chain passes on k rows, not n
+                sh2, inv2 = order2
+                n_, k = zb.shape[0], min(zb.shape[0], ORDER2_SUB)
+                cs2 = [c[:k] for c in cs]
+                u2 = jax.vmap(sh2.transform)(zb[:k], cs2[2])
+                zp2 = ([jax.vmap(lambda uu, cc: inv2(sh2.inverse(uu, cc), cc))(u2, c) for c in cs2[:2]] if ypm is None
+                       else [jax.vmap(inv2)(y[:k], c) for y, c in zip(ypm, cs2[:2])])
+                z02 = jax.vmap(lambda uu, cc: inv2(sh2.inverse(uu, cc), cc))(u2, cs2[2])
+                r2 = (zp2[0] + zp2[1] - 2 * z02 - dtrue[:k, 5:]) / dr_scale[5:] * jnp.sqrt(n_ / k)
+                r2 = jnp.zeros((n_, 5), r2.dtype).at[:k].set(r2)
+                return jnp.concatenate([(d - dtrue[:, :5]) / dr_scale[:5], r2], axis=-1)
+            z0 = jax.vmap(lambda uu, cc: inv(sh.inverse(uu, cc), cc))(u, cs[2])
+            d = jnp.concatenate([d, zp[0] + zp[1] - 2 * z0], axis=-1)
+        return (d - dtrue) / dr_scale
 
     assert resp_mdd is None or g_resp is not None, "resp_mdd needs g_resp"
+    assert g_resp_cv is None or g_resp is not None, "g_resp_cv needs g_resp"
+    cv_j = None if g_resp_cv is None else tuple(jnp.asarray(tf(y_), jnp.float32) for y_ in g_resp_cv)
+    assert not mixed or g_resp is None or grid_resp, "mixed needs the grid form of g_resp (--g-resp-grid)"
     if resp_mdd is not None:
         mdd_weight, w_mdd = resp_mdd[0], jnp.asarray(resp_mdd[1], jnp.float32)
 
@@ -1038,13 +1241,67 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
             return inv
         return lambda zz, cc: inv(adapter.inverse_and_log_det(zz, cc)[0], cc)
 
+    def _order2_chain(model, decouple):
+        """(shear layer, generative centroid step) of `model` with EVERY leaf stop-gradiented except the adapter's
+        second-order net (`--adapter-order2`): the g_resp2 slots then train only `net2`, the same decoupling as
+        `--shear-split` (2026-11-05, RESULTS 5.21: through a first-order-only adapter the second-order labels forced a
+        coherent first-order misfit, 5.16).  None without g_resp2 or without `net2` (old behaviour)."""
+        ad = _adapter_layer(model)
+        if not g_resp2_weight or ad is None or getattr(ad, "net2", None) is None:
+            return None
+        sg = jax.tree.map(lambda v: jax.lax.stop_gradient(v) if eqx.is_array(v) else v, model)
+        sg = eqx.tree_at(lambda m: _adapter_layer(m).net2, sg, ad.net2)
+        lay = _sigmax_layer(sg)
+        inv0 = ((lambda zz, cc: _sigmax_inverse_decoupled(lay, zz, cc)) if decouple
+                else (lambda zz, cc: lay.inverse_and_log_det(zz, cc)[0]))
+        return _shear_layer(sg), _gen_inv(inv0, _adapter_layer(sg))
+
     # Fixed budget: the same 2000-step linear warmup as train_loop.fit, then cosine to zero.
     opt = optax.chain(optax.clip_by_global_norm(1.0),
                       optax.adam(lr if converge else optax.warmup_cosine_decay_schedule(
                           0.0, lr, min(2000, steps // 10), steps, end_value=0.0)))
-    params, static = eqx.partition(flow, _sigmax_trainable(flow))
+    heads = None
+    if g_resp_gls:
+        assert not RESP_AT_FLOW, "--resp-at-flow is not wired into the GLS heads"
+        assert g_resp is not None and grid_resp and not g_resp2_weight and g_resp_cv is not None, \
+            "g_resp_gls needs the grid form of g_resp, g_resp_cv, and no g_resp2_weight"
+        from scipy.spatial import cKDTree
+        rng_h = np.random.default_rng(int(jr.randint(jr.fold_in(key, 75), (), 0, 2 ** 30)))
+        sub = np.sort(rng_h.choice(len(z), min(60000, len(z)), replace=False))
+        _, nn = cKDTree(z).query(z[sub], k=3)                     # self, first and second neighbour in chart z
+        gsel = np.concatenate([[0], rng_h.choice(np.arange(1, len(grid)), min(15, len(grid) - 1), replace=False)])
+        cvd = cv_j[0] - cv_j[1]                                       # the template's own CV displacement in z
+        pairs = {"dz": [], "resp": []}
+        for g_ in gsel:
+            ydz, yr = dz_true_j[g_], dr_true[g_] - cvd
+            for nm, y in (("dz", ydz), ("resp", yr)):
+                yn = np.asarray(y)
+                pairs[nm].append((yn[sub] - yn[nn[:, 1]], yn[sub] - yn[nn[:, 2]],
+                                  np.broadcast_to(np.asarray(sx_feat[g_]), (len(sub), 3))))
+        heads = []
+        for i, (nm, sc_) in enumerate((("dz", scales), ("resp", np.asarray(dr_scale)))):
+            d1, d2, sxs = (np.concatenate([p_[j] for p_ in pairs[nm]]) for j in range(3))
+            zz = np.tile(z[sub], (len(gsel), 1))
+            print(f"  {nm} labels: neighbour-difference rms per slot, 1st / 2nd neighbour: " + "  ".join(
+                f"{np.sqrt(np.mean(d1[:, k] ** 2)):.3e}/{np.sqrt(np.mean(d2[:, k] ** 2)):.3e}" for k in range(5)), flush=True)
+            hd = fit_cov_head(RespCov(jr.fold_in(key, 76 + i), sc_), zz, sxs, d1, jr.fold_in(key, 80 + i), label=nm)
+            L, _ = hd(jnp.asarray(zz[-20000:], jnp.float32), jnp.asarray(sxs[-20000:], jnp.float32))
+            q2 = jnp.sum(jnp.einsum("nji,nj->ni", L, jnp.asarray(d2[-20000:] / np.sqrt(2.0), jnp.float32)) ** 2, -1)
+            print(f"  {nm} head on 2nd-neighbour pairs: quadratic per slot {float(jnp.mean(q2)) / 5:.3f} "
+                  f"(~ the 1st-neighbour value if the mean's change between neighbours is negligible)", flush=True)
+            heads.append(hd)
+        heads = tuple(heads)
+        del pairs
+    params, static = eqx.partition((flow, heads), (_sigmax_trainable(flow), False))   # heads frozen
+    opt = _order2_split_opt(opt, params)
     state = opt.init(params)
     n_grid = len(grid)
+
+    def gls(hd, r, zb, sx, logdet=True):
+        """per galaxy: |L^T r|^2 - 2 sum log diag L for an un-normalised (n, 5) residual r."""
+        L, ld = hd(zb, jnp.broadcast_to(sx, (zb.shape[0], 3)))
+        q = jnp.sum(jnp.einsum("nji,nj->ni", L, r) ** 2, -1)
+        return q - 2.0 * ld if logdet else q
     # EMA of the trained params, not just the raw final step. Each step's
     # gradient comes from ONE randomly-drawn scale out of `n_grid` (see the
     # loop below), so the raw params at any single step reflect whatever
@@ -1083,41 +1340,61 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
     # dict, built once) is harmless -- only a jitted function's closure bakes
     # concrete arrays in.
     data = dict(
-        zj=zj, dz_true_j=dz_true_j, cond_grid_j=cond_grid_j, dr_true=dr_true,
+        zj=zj, dz_true_j=dz_true_j, cond_grid_j=cond_grid_j, dr_true=(None if dr_host is not None else dr_true),
         zb_eval=zj[:n_full_eval], dz_true_eval=dz_true_j[:, :n_full_eval, :],
-        dr_true_eval=(dr_true[:, :n_full_eval, :] if grid_resp else None),
-        w_mdd=(w_mdd if resp_mdd is not None else None),
+        dr_true_eval=(jnp.asarray(dr_true[:, :n_full_eval, :]) if grid_resp else None),
+        w_mdd=(w_mdd if resp_mdd is not None else None), sx_feat=sx_feat, cv=cv_j,
     )
+    _cv = lambda d, sl: None if d["cv"] is None else tuple(y_[sl] for y_ in d["cv"])
 
     def step(params, state, idx, g, dz_b, dr_b, data, mult):
         def loss_fn(p):
-            model = eqx.combine(p, static)
+            model, heads_ = eqx.combine(p, static)
             layer = _sigmax_layer(model)
             zb = data["zj"][idx]
-            cond = jnp.tile(data["cond_grid_j"][g], (zb.shape[0], 1))
+            sx_b = data["sx_feat"][g]                      # (n, 3) per galaxy with `mixed`, else (3,)
+            cond = data["cond_grid_j"][g] if mixed else jnp.tile(data["cond_grid_j"][g], (zb.shape[0], 1))
             inv = ((lambda zz, cc: _sigmax_inverse_decoupled(layer, zz, cc))
                    if decouple_kappa else
                    (lambda zz, cc: layer.inverse_and_log_det(zz, cc)[0]))
-            z_pred = jax.vmap(inv)(zb, cond)
+            # g = 0 here, so the response cancellation (`SigmaXBlockLayer.vel`) is exactly zero: skip its cost
+            inv0 = inv if decouple_kappa else (lambda zz, cc: layer._inverse_x(zz, cc))
+            z_pred = jax.vmap(inv0)(zb, cond)
             dz_pred = z_pred - zb
             terms = jnp.mean(((dz_pred - dz_b) / scales_j) ** 2, axis=0)
-            loss = jnp.sum(terms)
+            loss = jnp.mean(gls(heads_[0], dz_pred - dz_b, zb, sx_b, logdet=False)) if heads_ is not None else jnp.sum(terms)
             if g_resp is not None:
                 sh = _shear_layer(model)
-                inv_resp = _gen_inv(inv, _adapter_layer(model))
+                layer_r = _sg_tri(layer)   # --resp-sg-tri: no g_resp gradient into the spin0_tri nets
+                inv_r = inv if layer_r is layer else (
+                    (lambda zz, cc: _sigmax_inverse_decoupled(layer_r, zz, cc)) if decouple_kappa else
+                    (lambda zz, cc: layer_r.inverse_and_log_det(zz, cc)[0]))
+                inv_resp = _gen_inv(inv_r, _adapter_layer(model))
                 if grid_resp:
                     # This step's drawn grid point `g` also picks which
                     # grid point's g_resp target/sigma_x apply -- over many
                     # steps every grid point gets covered in proportion to
                     # how often it's drawn, same as the dz-regression term.
-                    c_pm_g = _resp_cond(data["cond_grid_j"][g, 2:], H)
+                    c_pm_g = _resp_cond(data["cond_grid_j"][g, 2:], H)     # (n, 7) per galaxy with `mixed`
                 else:
                     c_pm_g = c_pm
-                rr = resp_resid(layer, sh, inv_resp, zb, dr_b, c_pm_g)
-                loss = loss + g_resp_weight * jnp.mean(jnp.sum(rr ** 2, axis=1))
+                rr = resp_resid(layer_r, sh, inv_resp, zb, at_flow(model, z_pred, dr_b) if RESP_AT_FLOW else dr_b,
+                                c_pm_g, _cv(data, idx), order2=_order2_chain(model, decouple_kappa))
+                if IMPLICIT_PEN and data["cv"] is not None:
+                    # --implicit-pen: the Sigma_X layer ALONE (no adapter) moving the template's own lensed points
+                    # should leave their difference unchanged -- the copy-mean shift does not respond to shear, so
+                    # the whole centroid response falls to the adapter (FINAL_VALIDATION_RESULTS.md, option 2)
+                    yp_, ym_ = _cv(data, idx)
+                    cs_ = [jnp.broadcast_to(c, (zb.shape[0], c.shape[-1])) for c in c_pm_g]
+                    imp = (jax.vmap(inv)(yp_, cs_[0]) - jax.vmap(inv)(ym_, cs_[1])) - (yp_ - ym_)
+                    loss = loss + IMPLICIT_PEN * jnp.mean(jnp.sum((imp / dr_scale[:5]) ** 2, axis=1))
+                loss = loss + g_resp_weight * jnp.mean(
+                    gls(heads_[1], rr * dr_scale, zb, sx_b if grid_resp else data["sx_feat"][0], logdet=False) if heads_ is not None
+                    else jnp.sum(rr ** 2, axis=1))
                 if resp_mdd is not None:
                     loss = loss + mdd_weight * jnp.mean(
-                        mdd_points(rr * data["w_mdd"][idx][:, None], mdd_dist(zb)))
+                        mdd_points(rr * data["w_mdd"][idx][:, None],
+                                   mdd_dist(jnp.concatenate([zb, data["sx_feat"][g]], 1) if mixed else zb)))
             return loss, terms
 
         (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
@@ -1152,7 +1429,7 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
     # once -- same value, associativity of the sum makes the chunking
     # invisible to the result).
     def _per_galaxy_loss(params, data):
-        model = eqx.combine(params, static)
+        model, heads_ = eqx.combine(params, static)
         layer = _sigmax_layer(model)
         inv = ((lambda zz, cc: _sigmax_inverse_decoupled(layer, zz, cc))
                if decouple_kappa else
@@ -1167,12 +1444,13 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
 
         def per_scale(args):
             if grid_resp:
-                cond_i, dz_true_i, dr_true_i = args
+                cond_i, dz_true_i, dr_true_i, sx_i = args
             else:
-                cond_i, dz_true_i = args
+                cond_i, dz_true_i, sx_i = args
             z_pred_i = jax.vmap(inv, in_axes=(0, None))(data["zb_eval"], cond_i)
             dz_pred_i = z_pred_i - data["zb_eval"]
-            sums_i = jnp.sum(((dz_pred_i - dz_true_i) / scales_j) ** 2, axis=1)
+            sums_i = (gls(heads_[0], dz_pred_i - dz_true_i, data["zb_eval"], sx_i, logdet=False) if heads_ is not None
+                      else jnp.sum(((dz_pred_i - dz_true_i) / scales_j) ** 2, axis=1))
             if grid_resp:
                 # Folded into the SAME grid-chunked `lax.map` as the dz term
                 # (rather than a second one) -- this grid point's own g_resp
@@ -1180,22 +1458,27 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
                 # also averages the response term over every grid point, not
                 # just the base one.
                 c_pm_i = _resp_cond(cond_i[2:], H)
-                rr = resp_resid(layer, sh, inv_resp, data["zb_eval"], dr_true_i, c_pm_i)
-                sums_i = sums_i + g_resp_weight * jnp.sum(rr ** 2, axis=1)
+                if RESP_AT_FLOW:
+                    dr_true_i = at_flow(model, z_pred_i, dr_true_i)
+                rr = resp_resid(layer, sh, inv_resp, data["zb_eval"], dr_true_i, c_pm_i, _cv(data, slice(n_full_eval)))
+                sums_i = sums_i + g_resp_weight * (gls(heads_[1], rr * dr_scale, data["zb_eval"], sx_i, logdet=False)
+                                                   if heads_ is not None else jnp.sum(rr ** 2, axis=1))
                 if resp_mdd is not None:
                     sums_i = sums_i + mdd_weight * mdd_points(rr * w_eval[:, None], A_eval)
             return sums_i
 
         # (n_grid, n_eval) -> per galaxy, averaged over the grid; its mean is
         # the old all-scale full loss exactly (`train_loop.fit` needs per point).
-        map_args = ((data["cond_grid_j"], data["dz_true_eval"], data["dr_true_eval"])
-                    if grid_resp else (data["cond_grid_j"], data["dz_true_eval"]))
+        map_args = ((data["cond_grid_j"], data["dz_true_eval"], data["dr_true_eval"], data["sx_feat"])
+                    if grid_resp else (data["cond_grid_j"], data["dz_true_eval"], data["sx_feat"]))
         sums = jax.lax.map(per_scale, map_args,
                             batch_size=min(_FULL_LOSS_CHUNK, n_grid))
         out = jnp.mean(sums, axis=0)
         if g_resp is not None and not grid_resp:
-            rr = resp_resid(layer, sh, inv_resp, data["zb_eval"], data["dr_true"][:n_full_eval], c_pm)
-            out = out + g_resp_weight * jnp.sum(rr ** 2, axis=1)
+            rr = resp_resid(layer, sh, inv_resp, data["zb_eval"], data["dr_true"][:n_full_eval], c_pm,
+                            _cv(data, slice(n_full_eval)))
+            out = out + g_resp_weight * (gls(heads_[1], rr * dr_scale, data["zb_eval"], data["sx_feat"][0], logdet=False)
+                                         if heads_ is not None else jnp.sum(rr ** 2, axis=1))
             if resp_mdd is not None:
                 out = out + mdd_weight * mdd_points(rr * w_eval[:, None], A_eval)
         return out
@@ -1212,13 +1495,17 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
         weighted conditional-mean term, with a permutation z (r shuffled against z)."""
         if g_resp is None:
             return
-        model = eqx.combine(p, static)
+        model = eqx.combine(p, static)[0]
         layer = _sigmax_layer(model)
         inv = lambda zz, cc: layer.inverse_and_log_det(zz, cc)[0]
         c0 = _resp_cond(data["cond_grid_j"][0, 2:], H) if grid_resp else c_pm
-        dr0 = data["dr_true"][0, :n] if grid_resp else data["dr_true"][:n]
+        drt = dr_host if dr_host is not None else data["dr_true"]
+        dr0 = jnp.asarray(drt[0, :n] if grid_resp else drt[:n])
+        if RESP_AT_FLOW:
+            c00 = jnp.broadcast_to(data["cond_grid_j"][0], (n, data["cond_grid_j"].shape[-1]))
+            dr0 = at_flow(model, eqx.filter_jit(jax.vmap(inv))(data["zj"][:n], c00), dr0)
         rr = eqx.filter_jit(resp_resid)(layer, _shear_layer(model), _gen_inv(inv, _adapter_layer(model)),
-                                        data["zj"][:n], dr0, c0)
+                                        data["zj"][:n], dr0, c0, _cv(data, slice(n)))
         w = data["w_mdd"][:n, None] if resp_mdd is not None else jnp.ones((n, 1))
         A = mdd_dist(data["zj"][:n])
         f = jax.jit(lambda r, A_: jnp.mean(mdd_points(r, A_)))     # A as an argument, not a baked-in constant
@@ -1260,24 +1547,33 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
         return (params, state, ema_params), (loss, aux)
 
     @eqx.filter_jit
-    def run_chunk(params, state, ema_params, idx_chunk, g_chunk, data, mult=1.0):
+    def run_chunk(params, state, ema_params, idx_chunk, g_chunk, data, mult=1.0, dr_b_host=None):
         # Gather the chunk's targets BEFORE the scan: closed over inside it, XLA
         # copied the (K, N, 5) grids into the loop (GPU OOM at 403 points).
-        dz_b = data["dz_true_j"][g_chunk[:, None], idx_chunk]
+        gi = g_chunk if mixed else g_chunk[:, None]        # (n, batch) per galaxy, or (n,) per step
+        dz_b = data["dz_true_j"][gi, idx_chunk]
         dr = data["dr_true"]
-        dr_b = None if dr is None else (dr[g_chunk[:, None], idx_chunk] if grid_resp else dr[idx_chunk])
+        dr_b = dr_b_host if dr_b_host is not None else (
+            None if dr is None else (dr[gi, idx_chunk] if grid_resp else dr[idx_chunk]))
         small = {k: v for k, v in data.items() if k not in ("dz_true_j", "dr_true")}
         return jax.lax.scan(lambda c, x: scan_body(c, x, small, mult),
                              (params, state, ema_params), (idx_chunk, g_chunk, dz_b, dr_b))
+
+    def host_dr(idx_chunk, g_chunk):
+        """this chunk's response targets gathered on the host (`dr_host`), or None (targets on the device)"""
+        if dr_host is None:
+            return None
+        ii, gg = np.asarray(idx_chunk), np.asarray(g_chunk)
+        return jnp.asarray(dr_host[gg if mixed else gg[:, None], ii] if grid_resp else dr_host[ii])
 
     if converge:
         def chunk_fn(carry, mult, n):
             params, state, ema_params, rng_key = carry
             rng_key, k_idx, k_g = jr.split(rng_key, 3)
             idx_chunk = jr.randint(k_idx, (n, batch), 0, len(m0))
-            g_chunk = jr.randint(k_g, (n,), 0, n_grid)
+            g_chunk = jr.randint(k_g, (n, batch) if mixed else (n,), 0, n_grid)
             (params, state, ema_params), (losses, auxs) = run_chunk(
-                params, state, ema_params, idx_chunk, g_chunk, data, mult)
+                params, state, ema_params, idx_chunk, g_chunk, data, mult, host_dr(idx_chunk, g_chunk))
             return (params, state, ema_params, rng_key), (losses, auxs)
 
         def report(i, out):
@@ -1286,7 +1582,7 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
             print(f"step {i:6d}  loss {float(losses[-1]):.5f}  " +
                   "  ".join(f"z{j} {a[j]:.5f}" for j in range(5)), flush=True)
 
-        save = lambda p, name: eqx.tree_serialise_leaves(f"{ckpt}_{name}.eqx", eqx.combine(p, static))
+        save = lambda p, name: eqx.tree_serialise_leaves(f"{ckpt}_{name}.eqx", eqx.combine(p, static)[0])
         mdd_report(params, "init")
         # Evaluated on the fixed `zb_eval` subsample of the TRAINING galaxies,
         # like the full loss always was: tiny nets on ~500k galaxies, so the
@@ -1313,7 +1609,7 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
                         save(carry[2], f"ck{i + REPORT}")
                         save(avg, f"avg{i + REPORT}")
             last = carry[2]          # the last params, tail included
-        return eqx.combine(last, static)
+        return eqx.combine(last, static)[0]
 
     mdd_report(params, "init")
     SCAN_CHUNK = min(REPORT, steps)
@@ -1323,18 +1619,18 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
         n = min(SCAN_CHUNK, steps - i)
         rng_key, k_idx, k_g = jr.split(rng_key, 3)
         idx_chunk = jr.randint(k_idx, (n, batch), 0, len(m0))
-        g_chunk = jr.randint(k_g, (n,), 0, n_grid)
+        g_chunk = jr.randint(k_g, (n, batch) if mixed else (n,), 0, n_grid)
         (params, state, ema_params), (losses, auxs) = run_chunk(
-            params, state, ema_params, idx_chunk, g_chunk, data)
+            params, state, ema_params, idx_chunk, g_chunk, data, 1.0, host_dr(idx_chunk, g_chunk))
         i += n
         a = [float(x) for x in auxs[-1]]
         # the all-scale eval costs about as much as a few hundred steps: every check_every, not every chunk
         fl = f"{float(full_loss(ema_params)):.5f}" if i % check_every == 0 or i == steps else "-"
-        print(f"step {i - 1:6d}  scale#{int(g_chunk[-1])}  loss {float(losses[-1]):.5f}  " +
+        print(f"step {i - 1:6d}  scale#{'mixed' if mixed else int(g_chunk[-1])}  loss {float(losses[-1]):.5f}  " +
               "  ".join(f"z{j} {a[j]:.5f}" for j in range(5)) +
               f"  |  EMA full-loss (all {n_grid} scales) {fl}", flush=True)
     mdd_report(ema_params, "final")
-    return eqx.combine(ema_params, static)
+    return eqx.combine(ema_params, static)[0]
 
 
 def check_sigmax(flow, copies, galaxies, sigma_x, n=4000, skip=0, cut=None):
@@ -1440,7 +1736,18 @@ def main():
     p.add_argument("--flow", default="flows/centroid.eqx")
     p.add_argument("--init", default="flows/shear.eqx",
                    help="shear checkpoint to warm-start bulk+shear from")
-    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--steps", type=int, default=200000)
+    p.add_argument("--implicit-pen", type=float, default=0.0,
+                   help="train-sigmax (2026-11-09): weight of a penalty on the Sigma_X layer's implicit shear response "
+                        "(layer-only lensed-point difference minus the template's own), in g_resp units; needs --g-resp-cv")
+    p.add_argument("--resp-at-flow", action="store_true",
+                   help="train-sigmax (2026-11-09): convert the moment-space response labels to z around the flow's own "
+                        "g = 0 copy mean (stop-gradient), not the label's; needs --g-resp-grid and --g-resp2-weight")
+    p.add_argument("--resp-sg-tri", action="store_true",
+                   help="train-sigmax (2026-11-09): stop the g_resp gradient into the spin0_tri nets (copy-mean term only)")
+    p.add_argument("--adapter-only", action="store_true",
+                   help="train-sigmax diagnostic (2026-11-09): freeze the Sigma_X layer, train only the adapter "
+                        "(pair with --resume)")
     p.add_argument("--resume", default=None, metavar="CENTROID.eqx",
                    help="train-sigmax: start from a trained centroid chain (same flags) instead of "
                         "the --init graft; pair with a small --lr to anneal it")
@@ -1450,14 +1757,33 @@ def main():
     p.add_argument("--noise-g", default=None, metavar="G.npz",
                    help="--g-resp-weight only: add G grad log p_t to the response target "
                         "(shear.noise_g_term) -- for noisy templates")
-    p.add_argument("--g-resp-weight", type=float, default=0.0,
+    p.add_argument("--copy-label-corr", default=None, metavar="CORR.npz",
+                   help="--g-resp-weight only: subtract the copy labels' recentring template-noise term c_rec "
+                        "(dev/copy_label_corr.py: lensed template ODD noise in the copy weights, per GALAXIES row, g1) "
+                        "from the response target; use with --noise-g, which removes the moment part")
+    p.add_argument("--g-resp-weight", type=float, default=1.0,
                    help="train-sigmax: weight of the whole-chain shear-response term "
                         "against the J-lensed copy means at g1 = +/-0.02 (0 = off)")
+    p.add_argument("--g-resp-cv", default=None, metavar="G.npz|none",
+                   help="--g-resp-weight only: feed the response term each template moved along the SHEAR stage's own "
+                        "target path (--train-data dm_dg + the noise-G term from this G file, as shear.py --noise-g; "
+                        "'none' if the shear stage had no --noise-g) instead of the frozen shear layer's lensed point: "
+                        "a control variate for the template's own dm_dg scatter (train_sigmax's g_resp_cv)")
+    p.add_argument("--g-resp-gls", action="store_true",
+                   help="--g-resp-weight only, not --g-resp2-weight: the response term as the Gaussian likelihood of the "
+                        "label with a learned smooth conditional covariance (RespCov, training-only) -- generalised least "
+                        "squares for the same conditional mean (train_sigmax's g_resp_gls)")
     p.add_argument("--resp-mdd-weight", type=float, default=0.0,
                    help="train-sigmax, with --g-resp-weight: weight of the conditional-mean "
                         "(MDD) penalty on the response residual, see train_sigmax's resp_mdd; "
                         "per-galaxy weights 1/(2.18/SNR + 0.0048) from --train-data (0 = off)")
-    p.add_argument("--g-resp-grid", action="store_true",
+    p.add_argument("--g-resp2-weight", type=float, default=1.0,
+                   help="with --g-resp-grid: also supervise the chain's second-order g response against the lensed "
+                        "copy means (train_sigmax's g_resp2_weight docstring)")
+    p.add_argument("--mixed-batch", action="store_true",
+                   help="train-sigmax: each galaxy in a batch draws its own Sigma_X grid point (train_sigmax's `mixed`) "
+                        "instead of one grid point per step")
+    p.add_argument("--g-resp-grid", action=argparse.BooleanOptionalAction, default=True,
                    help="--g-resp-weight only: apply the g_resp term at EVERY "
                         "training Sigma_X grid point (base + --multi-scale/"
                         "--anisotropic extra_scales), not just the base "
@@ -1483,7 +1809,7 @@ def main():
                    help="RNG seed of the --n-aniso Sigma_X cloud (default --seed + 2); fix it to train seeds on one cloud")
     p.add_argument("--flux-sas", type=_flux_sas, default=None,
                    help="fitted sinh-arcsinh warp of the flux axis as \"mu,sig,a,b\"; omit for the plain log10 this chart has always used. Gaussianises log10 Mf (skew 1.78 -> 0 on bulgedisc_v2). MUST match across bulk/shear/centroid/bias or the charts disagree.")
-    p.add_argument("--template-cut", type=float, nargs=2, default=None, metavar=("MF", "MRMF"),
+    p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="train only on templates with measured Mf >= MF and Mr/Mf >= MRMF "
                         "(bulk.selected); MUST match bulk/shear's")
     p.add_argument("--holdout", type=float, default=0.0,
@@ -1491,7 +1817,7 @@ def main():
                         "report `check` on. The split is WITHIN one population "
                         "-- never across populations, which is the thing this "
                         "method must never do.")
-    p.add_argument("--multi-scale", action="store_true",
+    p.add_argument("--multi-scale", action=argparse.BooleanOptionalAction, default=True,
                    help="train-sigmax only: also train against Sigma_X * "
                         "(1/1.4)^2 and Sigma_X * 1.4^2 (the catalog's own "
                         "documented valid margin, see --sigma-scale's help), "
@@ -1501,7 +1827,7 @@ def main():
                         "ellipticity-response ratio 0.79 -> 1.63 -> -0.09 "
                         "at scale 1.0 -> 0.8 -> 1.2 -- so this is not "
                         "optional if the layer needs to see varying noise.")
-    p.add_argument("--anisotropic", action="store_true",
+    p.add_argument("--anisotropic", action=argparse.BooleanOptionalAction, default=True,
                    help="train-sigmax only: also train against ANISOTROPIC "
                         "Sigma_X points, same trace as --sigma-scale's base. "
                         "Default is ANISO_TRAIN_POINTS (3 hand-picked "
@@ -1515,7 +1841,7 @@ def main():
                         "and train_sigmax's `extra_scales` mechanism, which "
                         "this generalises the identical way --multi-scale "
                         "does for pure noise-level changes.")
-    p.add_argument("--n-aniso", type=int, default=0,
+    p.add_argument("--n-aniso", type=int, default=400,
                    help="--anisotropic only: draw this many random "
                         "(|e|, theta) Sigma_X points instead of using the "
                         "fixed ANISO_TRAIN_POINTS grid. 0 (default) keeps "
@@ -1523,7 +1849,7 @@ def main():
     p.add_argument("--aniso-max", type=float, default=0.10,
                    help="--n-aniso only: max |e| to sample, uniform in "
                         "[0, this] x theta uniform in [0, pi).")
-    p.add_argument("--scale-margin", type=float, default=1.4,
+    p.add_argument("--scale-margin", type=float, default=1.5,
                    help="--multi-scale and --anisotropic --n-aniso only: the "
                         "noise-scale margin to train across, i.e. Sigma_X * "
                         "(1/this)^2 through Sigma_X * this^2. Default 1.4 "
@@ -1551,7 +1877,7 @@ def main():
                         "(D/c) error in the z3/z4 loss term. Experiment for "
                         "the PSF-anisotropy c-leak, see "
                         "[[psfe-leak-not-a-training-density-gap]].")
-    p.add_argument("--adapter", action="store_true",
+    p.add_argument("--adapter", action=argparse.BooleanOptionalAction, default=True,
                    help="train-sigmax (and check-sigmax/train/check) only: "
                         "build/load the flow with `bulk.build_flow(adapter="
                         "True)` -- SigmaXBlockLayer becomes g_blind and a "
@@ -1561,6 +1887,12 @@ def main():
                         "g_blind layer).")
     bulk.add_net_args(p)
     a = p.parse_args()
+    # 2026-11-06: the settled recipe is the default (FINAL_VALIDATION_RESULTS.md 5.21); "--template-cut 0 0" turns the cut off.
+    a.template_cut = a.template_cut if a.template_cut and any(a.template_cut) else None
+    if a.mode == "train-sigmax" and a.g_resp_cv is None:
+        p.error("--g-resp-cv G.npz is required to train (the g_resp control variate); 'none' for noiseless templates")
+    if a.mode == "train-sigmax" and a.net_adapter_order2 is None and "adapter_order2" not in bulk.net_kw(a.init):
+        a.net_adapter_order2 = 1   # settled: the adapter's decoupled second-order net (--adapter-order2 0: first order only)
     if a.fit_K and a.adapter:
         p.error("--fit-K is incompatible with --adapter: net_K is unused "
                 "when SigmaXBlockLayer is g_blind.")
@@ -1616,12 +1948,61 @@ def main():
             # shear layer (`models.centroid.shear_delta_invariants`) at the
             # just-grafted one -- otherwise it would go on delensing with the
             # PRE-graft (freshly initialised) shear coefficients instead of
-            # the warm-started ones the chain itself now uses.  Passing `m_train`
-            # also resyncs the shear layer's coefficient-net whitening stats
-            # (`coeffs.u_mean/.u_white`), stale by the same mechanism.
-            flow = bulk.sync_chart_constants(flow, m_train=m_train)
+            # the warm-started ones the chain itself now uses.
+            # NOT m_train (2026-10-31, FINAL_VALIDATION_RESULTS.md 5.15): the grafted shear coeffs already carry the
+            # shear stage's own whitening for this same chart; re-whitening on all rows changed the frozen shear
+            # layer's response (a common |e| tilt, 0.17% weak at |e| < 0.05, 0.2% strong at 0.2-0.3).
+            flow = bulk.sync_chart_constants(flow)
             print(f"warm started bulk + shear from {a.init}")
-        if a.resume:   # continue a trained centroid chain (overrides the --init graft)
+        global ADAPTER_ONLY, RESP_SG_TRI, IMPLICIT_PEN, RESP_AT_FLOW
+        RESP_AT_FLOW = a.resp_at_flow
+        ADAPTER_ONLY = a.adapter_only
+        RESP_SG_TRI = a.resp_sg_tri
+        IMPLICIT_PEN = a.implicit_pen
+        if a.resume and os.environ.get("BFD_ADAPTER_SI") == "1":
+            # 2026-11-09 diagnostic: the trained (non-scale-inv) chain with a FRESH scale_inv adapter swapped in
+            fresh = _adapter_layer(flow)
+            os.environ["BFD_ADAPTER_SI"] = "0"
+            old = bulk.load_flow(a.resume, m_train, key=jr.key(a.seed), shear=True, centroid=True,
+                                 flux_sas=a.flux_sas, adapter=True)
+            os.environ["BFD_ADAPTER_SI"] = "1"
+            flow = bulk.sync_chart_constants(eqx.tree_at(lambda f: _adapter_layer(f), old, replace=fresh))
+            print(f"resumed {a.resume} with a fresh scale_inv adapter (BFD_ADAPTER_SI)")
+        elif a.resume and _sigmax_layer(flow).vel is not None and not bulk.net_kw(a.resume).get("cancel"):
+            # 2026-11-09: a trained chain fine-tuned WITH the analytic response cancellation (`--sx-cancel 1`): no new
+            # nets, only the frozen shear snapshot, re-pointed at the chain's own shear layer by sync_chart_constants
+            old = bulk.load_flow(a.resume, m_train, key=jr.key(a.seed), shear=True, centroid=True,
+                                 flux_sas=a.flux_sas, adapter=a.adapter, cancel=0)
+            flow = bulk.sync_chart_constants(eqx.tree_at(lambda f: _sigmax_layer(f).vel, old, _shear_layer(old),
+                                                         is_leaf=lambda x: x is None))
+            print(f"resumed {a.resume} + the analytic response cancellation (--sx-cancel)")
+        elif a.resume and _sigmax_layer(flow).net_t0 is not None and not bulk.net_kw(a.resume).get("spin0_tri"):
+            # 2026-11-09: a trained chain fine-tuned WITH fresh (zero-init) spin0_tri nets
+            # load the old leaves into THIS build with its new nets set aside (static flags such as _tri_noe stay as built)
+            new = _sigmax_layer(flow)
+            fresh = (new.net_t0, new.net_t1, new.net_t2)
+            skel = eqx.tree_at(lambda f: (_sigmax_layer(f).net_t0, _sigmax_layer(f).net_t1, _sigmax_layer(f).net_t2),
+                               flow, (None, None, None))
+            old = eqx.tree_deserialise_leaves(a.resume, skel)
+            flow = eqx.tree_at(lambda f: (_sigmax_layer(f).net_t0, _sigmax_layer(f).net_t1, _sigmax_layer(f).net_t2),
+                               old, fresh, is_leaf=lambda x: x is None)
+            print(f"resumed {a.resume} + zero-init spin0_tri nets (--sx-spin0-tri, no-|e| {new._tri_noe})")
+        elif a.resume and _sigmax_layer(flow).net_mc_add is not None and not bulk.net_kw(a.resume).get("mc_size"):
+            # 2026-11-09: a trained chain fine-tuned WITH the size-dependent concentration shift (`--sx-mc-size 1`, zero-init)
+            old = bulk.load_flow(a.resume, m_train, key=jr.key(a.seed), shear=True, centroid=True,
+                                 flux_sas=a.flux_sas, adapter=a.adapter)
+            flow = eqx.tree_at(lambda f: _sigmax_layer(f).net_mc_add, old, _sigmax_layer(flow).net_mc_add,
+                               is_leaf=lambda x: x is None)
+            print(f"resumed {a.resume} + a zero-init size-dependent concentration shift (--sx-mc-size)")
+        elif a.resume and _sigmax_layer(flow).net_size_add is not None and not bulk.net_kw(a.resume).get("size_offset"):
+            # 2026-11-09: a trained chain fine-tuned WITH the new additive size shift (`--sx-size-offset 1`); the shift's
+            # net is zero-initialised, so the grafted chain starts identical to the trained one
+            old = bulk.load_flow(a.resume, m_train, key=jr.key(a.seed), shear=True, centroid=True,
+                                 flux_sas=a.flux_sas, adapter=a.adapter)
+            flow = eqx.tree_at(lambda f: _sigmax_layer(f).net_size_add, old, _sigmax_layer(flow).net_size_add,
+                               is_leaf=lambda x: x is None)
+            print(f"resumed {a.resume} + a zero-init additive size shift (--sx-size-offset)")
+        elif a.resume:   # continue a trained centroid chain (overrides the --init graft)
             flow = eqx.tree_deserialise_leaves(a.resume, flow)
             print(f"resumed the whole chain from {a.resume}")
         target, keep = weighted_copy_mean(copies, galaxies, sigma_x)
@@ -1749,6 +2130,32 @@ def main():
                     print(f"--noise-g: H x term rms / rms (m_+ - m_-)/2, (f r 1 2 c) "
                           f"{np.round(d_.std(0) / (0.5 * (np.asarray(g_resp[1]) - g_resp[2]).reshape(-1, 5).std(0)), 4)}")
                     g_resp = (H, g_resp[1] + d_.astype(np.float32), g_resp[2] - d_.astype(np.float32))
+                if a.copy_label_corr:
+                    # 2026-11-07 (GAUSSIAN_TOY_DERIVATION §8.5): the recentring part of the copy labels' template
+                    # noise, E[N_rec | T] = <J^-1, H J^-1 K1 - K2>, per galaxy; m_+ - m_- loses 2H c_rec.
+                    assert a.noise_g, "--copy-label-corr corrects only the recentring part; give --noise-g too"
+                    cr = np.load(a.copy_label_corr)["c"][keep][fit]
+                    bad = ~np.isfinite(cr).all(1)
+                    cr[bad] = 0.0
+                    d_r = (H * cr).astype(np.float32)
+                    print(f"--copy-label-corr: {int(bad.sum())} galaxies without a fit (zero); H x c_rec rms / rms "
+                          f"(m_+ - m_-)/2 (f r 1 2 c) "
+                          f"{np.round(d_r.std(0) / (0.5 * (np.asarray(g_resp[1]) - g_resp[2]).reshape(-1, 5).std(0)), 4)}")
+                    g_resp = (H, g_resp[1] - d_r, g_resp[2] + d_r)
+            g_resp_cv = None
+            if a.g_resp_cv:
+                assert g_resp is not None and a.init and a.train_data, "--g-resp-cv needs --g-resp-weight, --init, --train-data"
+                t_ = fitsio.read(a.train_data, columns=["moments", "cov", "dm_dg", "d2m_dg2"])
+                assert np.array_equal(t_["moments"], galaxies["moments"]), \
+                    "--train-data is not row-aligned with the copies' GALAXIES"
+                m_ = np.asarray(t_["moments"][keep][fit], np.float64)
+                D_ = np.asarray(t_["dm_dg"][keep][fit][:, 0], np.float64)          # g1 column, as the lensed labels
+                if a.g_resp_cv != "none":
+                    D_ = D_ + shear.noise_g_term(shear.bulk_score(prior, jnp.asarray(m_)),
+                                                 t_["cov"][keep][fit, 0], a.g_resp_cv)[:, 0]
+                W_ = np.asarray(t_["d2m_dg2"][keep][fit][:, 0], np.float64)        # g1 g1
+                g_resp_cv = (m_ + H * D_ + 0.5 * H * H * W_, m_ - H * D_ + 0.5 * H * H * W_)
+                print(f"--g-resp-cv: templates on the shear stage's own target path (noise-G {a.g_resp_cv})")
             resp_mdd = None
             if a.resp_mdd_weight:
                 assert a.train_data and g_resp is not None, "--resp-mdd-weight needs --train-data and --g-resp-weight"
@@ -1765,6 +2172,8 @@ def main():
             flow = train_sigmax(flow, m0[fit], (target - m0)[fit],
                                 sigma_x, jr.key(a.seed + 1), g_resp=g_resp,
                                 g_resp_weight=a.g_resp_weight, resp_mdd=resp_mdd,
+                                g_resp2_weight=a.g_resp2_weight, mixed=a.mixed_batch, g_resp_cv=g_resp_cv,
+                                g_resp_gls=a.g_resp_gls,
                                 steps=a.steps, batch=a.batch,
                                 lr=a.lr if a.lr is not None else 3e-3,
                                 extra_scales=extra_scales,

@@ -8,7 +8,7 @@
 Fails (exit 1) if more than 1% of targets fall outside the Sigma_X cloud or any kernel is not PD.
 Usage: python dev/desv_check.py TARGETS.fits COPIES.fits TEMPLATES.fits [MARGIN]
 """
-import sys
+import os, sys
 import numpy as np, fitsio, bfd
 
 EMAX = 0.10
@@ -32,6 +32,7 @@ print(f"C_M - <C_tmpl>: min-eigenvalue ratio p0/p1/p50 {np.percentile(ev, (0, 1,
 # sim --nproc once dropped psf_e silently (memory sim-nproc-dropped-psf-e): the PSF spread must reach cov_odd
 spread = np.median(e) > 1e-3 and ratio.std() / ratio.mean() > 0.05
 print(f"PSF variation reached the renders (median |e| > 1e-3, trace sd > 5%): {spread}")
-ok = out.mean() <= 0.01 and ev.min() > 0 and spread
+FIXED = os.environ.get("FIXED") == "1"   # fixed-condition run (dev/desv_fixed.sh): the spread must be ABSENT
+ok = out.mean() <= 0.01 and ev.min() > 0 and spread != FIXED
 print("desv pre-flight", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

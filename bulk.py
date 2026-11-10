@@ -58,7 +58,7 @@ from paramax import non_trainable
 
 from models.bijections import (CentroidShearAdapter, EquivariantAutoregressiveLayer,
                                RawMomentStandardize, SigmaXBlockLayer,
-                               concentration_phi, in_support, spin2_bound, E_MAX)
+                               concentration_phi, conc_slot, in_support, spin2_bound, E_MAX)
 from models.centroid import CentroidMarginalize  # noqa: F401 -- kept importable, see build_flow
 from models.shear import ShearResponse
 
@@ -119,7 +119,7 @@ LABEL_FONTSIZE, TICK_LABELSIZE = 34, 24
 # now a hard boundary of the flow's chart, so it is defined next to the chart.
 # Mc/Mr ceiling, the identical point-source argument one moment order up --
 # see models.bijections.POINT_SOURCE_MC.
-from models.bijections import POINT_SOURCE, POINT_SOURCE_MC  # noqa: E402,F401
+from models.bijections import POINT_SOURCE, POINT_SOURCE_MC, check_point_source  # noqa: E402,F401
 from models.bijections import _W0, _bounded_log_scale  # noqa: E402
 from models.shear import _Q_LOC, _Q_SCALE  # noqa: E402
 
@@ -162,14 +162,25 @@ def sel_prob(m, cov, cut):
     bfd order: [0]=ff, [1]=fr, [5]=rr).  A randomised selection that depends only on observed
     (m, C), so `log_p_unselected`'s censored likelihood is exact for it; its width is the template
     noise, so it is the same cut as `selected`, smeared by what the template could have measured."""
+    return _sel_widths(m, *sel_widths(cov, cut[1]), cut)
+
+
+def sel_widths(cov, k):
+    """(s_f, s_u) of `sel_prob`: the only two numbers of a template's covariance the selection sees."""
+    return (jnp.sqrt(cov[..., 0]), jnp.sqrt(cov[..., 5] + k * k * cov[..., 0] - 2.0 * k * cov[..., 1]))
+
+
+def _sel_widths(m, sf, su, cut):
     k = cut[1]
-    sf = jnp.sqrt(cov[..., 0])
-    su = jnp.sqrt(cov[..., 5] + k * k * cov[..., 0] - 2.0 * k * cov[..., 1])
     return (jax.scipy.stats.norm.cdf((m[..., 0] - cut[0]) / sf)
             * jax.scipy.stats.norm.cdf((m[..., 1] - k * m[..., 0]) / su))
 
 
 T_GRID = np.linspace(0.5, 1.5, 41)
+# 2026-10-22: per-template PSFs (m10v) make s_u / s_f vary (0.80-1.44), so P(unselected | C_i) is a
+# function of (s_f, s_u) / reference: a 2D table, same 0.025 step in s_f, 0.04 in s_u.
+TF_GRID = np.linspace(0.5, 1.6, 45)
+TU_GRID = np.linspace(0.5, 2.1, 41)
 
 
 def noise_scale(cov):
@@ -180,9 +191,16 @@ def noise_scale(cov):
     ref = np.median(cov[:, 0])
     t = np.sqrt(cov[:, 0] / ref)
     c_ref = np.median(cov / (t * t)[:, None], axis=0)
-    assert np.allclose(cov, (t * t)[:, None] * c_ref, rtol=1e-4, atol=1e-6 * np.abs(c_ref).max()), \
-        "template covariances are not one shape times a scale; log_p_unselected's t grid would be wrong"
-    assert t.min() >= T_GRID[0] and t.max() <= T_GRID[-1], f"noise scale {t.min():.3f}-{t.max():.3f} outside T_GRID"
+    if np.allclose(cov, (t * t)[:, None] * c_ref, rtol=1e-4, atol=1e-6 * np.abs(c_ref).max()):
+        assert t.min() >= T_GRID[0] and t.max() <= T_GRID[-1], f"noise scale {t.min():.3f}-{t.max():.3f} outside T_GRID"
+        return t, c_ref
+    # Shapes differ (per-template PSF): t = (s_f, s_u) / those of C_ref = the median covariance, (n, 2).
+    # `cut` is not known here; k = 1.5 is every --template-cut in use -- asserted in log_p_unselected.
+    c_ref = np.median(cov, axis=0)
+    w, w0 = np.stack(sel_widths(cov, 1.5), 1), np.array(sel_widths(c_ref, 1.5))
+    t = w / w0
+    for j, (g, nm) in enumerate(((TF_GRID, "s_f"), (TU_GRID, "s_u"))):
+        assert t[:, j].min() >= g[0] and t[:, j].max() <= g[-1], f"{nm} scale {t[:, j].min():.3f}-{t[:, j].max():.3f} outside its grid"
     return t, c_ref
 
 
@@ -230,11 +248,34 @@ def log_p_unselected(model, key, n, cut, t, c_ref, condition=None, box=None):
     r = jax.vmap(lambda a, c: call(inv, a, c))(x0, cond) - z
     d = jnp.linalg.solve(J, r[..., None])[..., 0]
     x = x0 - (d - jax.lax.stop_gradient(d))     # value: the draw; gradient: -J^-1 dr/dtheta
+    if t.ndim == 2:   # per-template (s_f, s_u) scales: (45, 41) table, bilinear in both
+        assert cut[1] == 1.5, "noise_scale's 2D widths assume --template-cut k = 1.5"
+        sf0, su0 = sel_widths(jnp.asarray(c_ref), cut[1])
+        gf, gu = jnp.asarray(TF_GRID), jnp.asarray(TU_GRID)
+        s = jax.vmap(lambda f: jax.vmap(lambda u: jnp.sum(jnp.where(ok, _sel_widths(x, f * sf0, u * su0, cut), 0.0)))(gu))(gf)
+        tab = s / jnp.maximum(jnp.sum(ok), 1)
+        coords = jnp.stack([(t[:, 0] - gf[0]) / (gf[1] - gf[0]), (t[:, 1] - gu[0]) / (gu[1] - gu[0])])
+        p_sel = jax.scipy.ndimage.map_coordinates(tab, coords, order=1)
+        return jnp.log1p(-jnp.minimum(p_sel, 1.0 - 1.0 / n))
     tg = jnp.asarray(T_GRID)
     covg = (tg * tg)[:, None] * jnp.asarray(c_ref)[None, :]
     s = jnp.where(ok[None, :], sel_prob(x[None, :, :], covg[:, None, :], cut), 0.0)   # (41, n)
-    p_sel = jnp.interp(t, tg, jnp.sum(s, 1) / jnp.maximum(jnp.sum(ok), 1))
+    p_sel = _interp_dense(t, tg, jnp.sum(s, 1) / jnp.maximum(jnp.sum(ok), 1))
     return jnp.log1p(-jnp.minimum(p_sel, 1.0 - 1.0 / n))
+
+
+def _interp_dense(x, xp, fp):
+    """`jnp.interp(x, xp, fp)`, same arithmetic, but fp[i-1], fp[i] are picked by one-hot sums (one nonzero term:
+    exact) instead of gathers.  The gradient w.r.t. `fp` is then a column reduction; jnp.interp's is a scatter-add of
+    every x into len(xp) bins, whose atomic contention was 1.8 ms of an 11 ms bulk step (2026-10-27).  The bin search
+    compares all at once instead of jnp.searchsorted's sequential loop: same index."""
+    n = xp.shape[0]
+    i = jnp.clip(jnp.sum(x[:, None] >= xp[None, :], 1), 1, n - 1)   # searchsorted(xp, x, side='right')
+    hi, lo = jax.nn.one_hot(i, n, dtype=fp.dtype), jax.nn.one_hot(i - 1, n, dtype=fp.dtype)
+    f_lo, f_hi = jnp.sum(lo * fp, 1), jnp.sum(hi * fp, 1)
+    x_lo, dx = jnp.sum(lo * xp, 1), jnp.sum(hi * xp, 1) - jnp.sum(lo * xp, 1)
+    f = f_lo + ((x - x_lo) / dx) * (f_hi - f_lo)
+    return jnp.where(x < xp[0], fp[0], jnp.where(x > xp[-1], fp[-1], f))
 
 
 def load_cov(path):
@@ -262,18 +303,17 @@ def to_coords(m, flux_sas=None):
         mu, sig, a, b = flux_sas
         f = np.sinh((np.arcsinh((f - mu) / sig) - a) / b)
     r = m[:, 1] / m[:, 0]
-    # Mc/Mr - Phi(r)/r: see RawMomentStandardize's docstring for why the
-    # exact weight-kernel prediction Phi(r) is subtracted off.  MUST call the
-    # same `concentration_phi` as `_forward_transform`, not reimplement it.
+    # Slot 2 through the chart's own `conc_slot` (Mc Mf / Mr^2, or the legacy
+    # Mc/Mr - Phi(r)/r under BFD_MC_CHART=phi), never reimplemented here.
     # Slots 3, 4 through the chart's own `spin2_bound`, not the bare ratio: with
     # the E_MAX ceiling they differ by ~1/E_MAX even at small |e|.
     w = np.asarray(spin2_bound(m[:, 2] / m[:, 1], m[:, 3] / m[:, 1]))
-    return np.stack([f, r, m[:, 4] / m[:, 1] - np.asarray(concentration_phi(r)) / r,
-                     w[0], w[1]], axis=-1)
+    return np.stack([f, r, np.asarray(conc_slot(m[:, 0], m[:, 1], m[:, 4])), w[0], w[1]], axis=-1)
 
 
 def coeff_stats(t, mean=None, std=None):
-    """(mean, W) whitening the ShearResponse coefficient net's four inputs.
+    """(mean, W, lo, hi): whitening of the ShearResponse coefficient net's four inputs, and their
+    training range (`models.shear._Coeffs.inputs`' clamp under --shear-bound).
 
     `t` is the chart output for the training set.  The net sees
     `[z0, z1, z2, (|e|^2 - 2)/2]` in STANDARDISED coordinates, so reproduce that
@@ -295,13 +335,14 @@ def coeff_stats(t, mean=None, std=None):
     q = z[:, 3] ** 2 + z[:, 4] ** 2
     u = np.stack([z[:, 0], z[:, 1], z[:, 2], (q - _Q_LOC) / _Q_SCALE], axis=-1)
     cov = np.cov(u.T) + 1e-8 * np.eye(4)
-    return u.mean(0), np.linalg.inv(np.linalg.cholesky(cov))
+    return u.mean(0), np.linalg.inv(np.linalg.cholesky(cov)), u.min(0), u.max(0)
 
 
 def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH,
                shear=False, centroid=False,
                flux_sas=None, adapter=False, shear_width=128, shear_depth=3,
-               sigmax_width=32, sigmax_depth=2, adapter_width=32):
+               sigmax_width=32, sigmax_depth=2, adapter_width=32, mono_bend=0, shear_bound=0, shear_split=0, shear_edge0=0,
+               adapter_order2=0, scale_inv=0, size_offset=0, mc_size=0, spin0_tri=0, cancel=0):
     """Bulk flow standardised against `m_train`; conditioned on g and/or Sigma_X.
 
     The generative stack is ``base -> bulk -> shear(g) -> centroid(Sigma_X) ->
@@ -348,7 +389,7 @@ def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH
         # because it acts on coordinates already close to the standard normal
         # base, where the map it has to make is the most predictable.
         bulk.append(EquivariantAutoregressiveLayer(
-            k, nn_width, nn_depth, jax.nn.silu, bend=(i == 0)))
+            k, nn_width, nn_depth, jax.nn.silu, bend=(i == 0), mono=bool(mono_bend)))
         # Cycle through all six orderings of the three SPIN-0 coordinates, so no
         # one of them is permanently the unconditional head of the autoregression
         # and every pairwise dependence gets modelled in both directions.  The
@@ -392,6 +433,7 @@ def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH
         # turned it up.
         e_scale=float(np.sqrt(0.5 * (t.std(0)[3] ** 2 + t.std(0)[4] ** 2))),
         u_mean=_u_stats[0], u_white=_u_stats[1],
+        u_box=_u_stats[2:] if shear_bound else None, split_qr=bool(shear_split), edge0=int(shear_edge0),
         chart_loc=t.mean(0)[:3], chart_scale=t.std(0)[:3])
         if shear else None)
     # SigmaXBlockLayer (models/bijections.py) replaces CentroidMarginalize here:
@@ -419,11 +461,15 @@ def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH
                                         full_cond_dim=cond or 3,
                                         log_scale_mean=10.8, e_max=0.1,
                                         size_loc=float(t.mean(0)[1] / t.std(0)[1]),
-                                        g_blind=adapter)]
+                                        g_blind=adapter, scale_inv=bool(scale_inv),
+                                        nu_k=float(2 * np.log(10.0) * t.std(0)[0]), size_offset=bool(size_offset), mc_size=bool(mc_size),
+                                        spin0_tri=int(spin0_tri), vel=(shear_layer if cancel else None))]
                       if centroid else [])
     adapter_layer = ([CentroidShearAdapter(
         jr.fold_in(k_centroid, 1), nn_width=adapter_width, log_scale_mean=10.8, e_max=0.1,
-        e_scale=float(np.sqrt(0.5 * (t.std(0)[3] ** 2 + t.std(0)[4] ** 2))))]
+        e_scale=float(np.sqrt(0.5 * (t.std(0)[3] ** 2 + t.std(0)[4] ** 2))), order2=bool(adapter_order2),
+        scale_inv=bool(scale_inv) or os.environ.get("BFD_ADAPTER_SI") == "1",   # env: 2026-11-09 diagnostic only
+        nu_k=float(2 * np.log(10.0) * t.std(0)[0]))]
                      if adapter else [])
     head = centroid_layer + adapter_layer + ([shear_layer] if shear else [])
     bijection = Invert(Chain([raw2standard, *head, *bulk]).merge_chains())
@@ -587,6 +633,11 @@ def sync_chart_constants(flow, m_train=None):
                             lambda f, i=i: f.bijection.bijection.bijections[i].coeffs.u_white]
                 values += [non_trainable(jnp.asarray(u_stats[0], jnp.float32)),
                            non_trainable(jnp.asarray(u_stats[1], jnp.float32))]
+                if b.bound:   # the box is in the same chart-standardised inputs, so it goes stale the same way
+                    getters += [lambda f, i=i: f.bijection.bijection.bijections[i].coeffs.u_lo,
+                                lambda f, i=i: f.bijection.bijection.bijections[i].coeffs.u_hi]
+                    values += [non_trainable(jnp.asarray(u_stats[2], jnp.float32)),
+                               non_trainable(jnp.asarray(u_stats[3], jnp.float32))]
             flow = eqx.tree_at(lambda f: [g(f) for g in getters], flow, values)
     # `CentroidShearAdapter` resyncs the SAME way as `ShearResponse.e_scale`
     # above, and for the identical reason -- it un-standardises z3, z4 by it
@@ -614,6 +665,19 @@ def sync_chart_constants(flow, m_train=None):
             flow = eqx.tree_at(
                 lambda f, i=i: f.bijection.bijection.bijections[i]._size_loc,
                 flow, non_trainable(chart.mean[1] / chart.std[1]))
+    # `scale_inv` centroid layers: nu_k = 2 ln10 chart.std[0] (slot 0 = standardised log10 Mf) -- a chart statistic,
+    # stale after any graft exactly like `_size_loc`.
+    for i, b in enumerate(flow.bijection.bijection.bijections):
+        if isinstance(b, (SigmaXBlockLayer, CentroidShearAdapter)) and getattr(b, "scale_inv", False):
+            flow = eqx.tree_at(
+                lambda f, i=i: f.bijection.bijection.bijections[i]._nu_k,
+                flow, non_trainable(2 * jnp.log(10.0) * chart.std[0]))
+    # `SigmaXBlockLayer.vel` (the response cancellation's frozen shear snapshot): re-pointed at the chain's own,
+    # just-synced ShearResponse, so the cancellation always uses the velocity the chain itself applies.
+    for i, b in enumerate(flow.bijection.bijection.bijections):
+        if isinstance(b, SigmaXBlockLayer) and b.vel is not None:
+            sh = next(c for c in flow.bijection.bijection.bijections if isinstance(c, ShearResponse))
+            flow = eqx.tree_at(lambda f, i=i: f.bijection.bijection.bijections[i].vel, flow, sh)
     for i, b in enumerate(flow.bijection.bijection.bijections):
         if isinstance(b, CentroidMarginalize):
             flow = eqx.tree_at(
@@ -629,7 +693,19 @@ def sync_chart_constants(flow, m_train=None):
 NET_FLAGS = {"layers": "--bulk-layers", "nn_width": "--bulk-width", "nn_depth": "--bulk-depth",
              "shear_width": "--shear-width", "shear_depth": "--shear-depth",
              "sigmax_width": "--sigmax-width", "sigmax_depth": "--sigmax-depth",
-             "adapter_width": "--adapter-width"}
+             "adapter_width": "--adapter-width",
+             "mono_bend": "--mono-bend",   # 1: the bend cannot fold (models.bijections._MONO_J); a flag, not a size
+             "shear_bound": "--shear-bound",   # 1: physics-bounded shear response (models.shear._Coeffs.inputs,
+                                               # project_to_physics); a flag, not a size
+             "shear_split": "--shear-split",   # 1: R-only shear coefficients from their own net (_Coeffs.net_r); a flag
+             "shear_edge0": "--shear-edge0",   # point-source taper (models.shear.project_to_physics edge0): 0 all terms,
+                                               # 1 the e-independent terms only (2026-11-06), 2 none (2026-11-07); a flag
+             "adapter_order2": "--adapter-order2",   # 1: the adapter's own second-order net (CentroidShearAdapter.net2); a flag
+             "scale_inv": "--sx-scale-inv",   # 1: centroid layers see flux and Sigma_X only via nu = ln|Sigma_X|^1/2 - 2 ln Mf
+             "size_offset": "--sx-size-offset",   # 1: additive size shift in the Sigma_X layer (SigmaXBlockLayer.net_size_add)
+             "mc_size": "--sx-mc-size",   # 1: size-dependent concentration shift in the Sigma_X layer (SigmaXBlockLayer.net_mc_add)
+             "spin0_tri": "--sx-spin0-tri",   # 1: the three spin-0 shifts share one triangular structure (SigmaXBlockLayer.net_t0/1/2); 2: without the |e| input
+             "cancel": "--sx-cancel"}   # 1: analytic cancellation of the Sigma_X layer's implicit shear response (SigmaXBlockLayer.vel)   # 1: the three spin-0 shifts share one triangular structure (SigmaXBlockLayer.net_t0/1/2); 2: without the |e| input
 
 
 def add_net_args(p):
@@ -639,9 +715,14 @@ def add_net_args(p):
 
 
 def net_kw(path):
-    """Non-default network sizes of the flow at `path` ({} without a sidecar)."""
+    """Non-default network sizes of the flow at `path` ({} without a sidecar); checks the sidecar's point-source
+    constants against this process's (2026-11-06)."""
     side = f"{path}.json"
-    return json.load(open(side)) if path and os.path.exists(side) else {}
+    if not (path and os.path.exists(side)):
+        return {}
+    kw = json.load(open(side))
+    check_point_source(kw.pop("point_source", None), path)
+    return kw
 
 
 def merged_net_kw(a, upstream=None):
@@ -652,12 +733,9 @@ def merged_net_kw(a, upstream=None):
 
 
 def save_net_kw(path, kw):
-    """Write (or remove a stale) sidecar next to the checkpoint at `path`."""
-    side = f"{path}.json"
-    if kw:
-        json.dump(kw, open(side, "w"))
-    elif os.path.exists(side):
-        os.remove(side)
+    """Write the sidecar next to the checkpoint at `path`: its non-default network sizes and (2026-11-06) the
+    point-source chart constants it was trained with."""
+    json.dump({**kw, "point_source": [POINT_SOURCE, POINT_SOURCE_MC]}, open(f"{path}.json", "w"))
 
 
 def load_flow(path, m_train, key=None, **kw):
@@ -682,6 +760,8 @@ def load_flow(path, m_train, key=None, **kw):
     """
     key = jr.key(0) if key is None else key
     kw = {**net_kw(path), **kw}
+    if kw.get("scale_inv"):   # scale_inv layers exist only in adapter chains (SigmaXBlockLayer must be g_blind)
+        kw.setdefault("adapter", True)
     flow = build_flow(key, m_train, **kw)
     if kw.get("adapter") or not (kw.get("shear") and kw.get("centroid")):
         # Caller already said which, or the adapter question doesn't even
@@ -733,7 +813,7 @@ def _layer_jacobian_penalty(layer, xi):
     s2 = layer.spin2
     q = x_s0[3] ** 2 + x_s0[4] ** 2
     u3 = (jnp.concatenate([x_s0[:3], (jnp.log1p(q) - _W0)[None]])
-          if s2.bend else x_s0[:3])
+          if s2.bend and not s2.mono else x_s0[:3])      # the `mono` bend's net reads spin-0 only
     p3 = jnp.sum(jax.jacfwd(s2.net)(u3) ** 2)
 
     x_out, _ = layer.transform_and_log_det(xi)
@@ -830,10 +910,30 @@ def tail_monotone_penalty(model, key, n, e_lo, box, fallback):
     return jnp.mean(jax.nn.relu(slope(r, m, phi) + 1.0 / r))
 
 
+def spin0_tail_penalty(model, key, n, u_max):
+    """mean sum_i log(max(|u_i|, U_i) / U_i) over the spin-0 chart coordinates u of widened base draws (2026-10-31).
+
+    The spin-0 analogue of `tail_monotone_penalty`: no mass may run away past the data's spin-0 envelope.  A base
+    corner (z1 ~ -2.5, z2 ~ +3.5, not an extreme draw) was carried by the spin-0 affine layers' extrapolated
+    conditioners from ~10 to |u| ~ 1e4 before the chart (each layer's scale up to 100, the data-adjacent one pinned
+    there), 8.6e-5 of the bulk's mass past |u| = 50 and an overflow in the chart's inverse for the unlucky slot
+    (FINAL_VALIDATION_RESULTS.md 5.12; the fold-free bulks failed the tail gate on it).  No template lives there, so
+    the NLL never sees it.  `u_max` (3,) = twice the training data's max |u| per slot, so the penalty is exactly zero
+    wherever the data or a Gaussian-tailed extrapolation of it reaches; base widened 1.5x like the |e| probes.  The
+    draws themselves are stop-gradient-ed but their path through the layers is not: the only gradient is "pull this
+    corner back in".  Spin-0 slots depend on the spin-0 sublayers and the spin-0 permutations alone, so the spin-2
+    sublayers (and the bend's bisection) are skipped; every step is affine with bounded scale, so u stays finite.
+    `max` keeps log's gradient off |u| <= U, where it would be 0 * inf."""
+    y = jax.lax.stop_gradient(1.5 * model.base_dist.sample(key, (n,)))
+    for L in reversed(model.bijection.bijection.bijections[1:]):
+        y = jax.vmap(L.spin0.inverse if isinstance(L, EquivariantAutoregressiveLayer) else L.inverse)(y)
+    return jnp.mean(jnp.sum(jnp.log(jnp.maximum(jnp.abs(y[:, :3]), u_max) / u_max), 1))
+
+
 def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
           ema=0.0, self_jac_weight=0.0, self_jac_samples=512, m_val=None,
           check_every=5000, tail_weight=0.0, tail_samples=1024, cut=None, cut_samples=4096,
-          cov_train=None, cov_val=None):
+          cov_train=None, cov_val=None, spin0_tail_weight=0.0):
     # The power-law flux gives log10(Mf) a long tail, so an outlier batch can blow
     # the NLL up mid-training and never recover -- clip, then decay the step size.
     # `m_val` given: train to convergence on it (`train_loop.fit`: constant LR,
@@ -847,6 +947,9 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
     e_lo = float(np.max(np.hypot(m_train[:, 2], m_train[:, 3]) / m_train[:, 1]))
     s0 = np.asarray(m_train)[:, [0, 1, 4]]
     box = (jnp.asarray(0.5 * s0.min(0)), jnp.asarray(2.0 * s0.max(0)))
+    # spin0_tail_penalty's envelope, from the chart as it starts (frozen whenever jac_weight is set)
+    u_d = jnp.abs(jax.vmap(chart_of(flow).transform)(data)[:, :3])
+    u_max = 2.0 * jnp.max(jnp.where(jnp.isfinite(u_d), u_d, 0.0), 0)
     # `cut`: soft censored likelihood, S_i log p(m_i) + (1 - S_i) log P(unselected | C_i)
     # (`sel_prob`, `log_p_unselected`); `cov_train`/`cov_val` are the templates' packed covariances.
     if cut:
@@ -960,6 +1063,8 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
             if tail_weight:
                 loss = loss + tail_weight * tail_monotone_penalty(
                     model, jr.fold_in(key, 1), tail_samples, e_lo, box, data[k0] if cut else data[idx[0]])
+            if spin0_tail_weight:
+                loss = loss + spin0_tail_weight * spin0_tail_penalty(model, jr.fold_in(key, 4), tail_samples, u_max)
             return loss, nll
         (loss, nll), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
         updates, state = opt.update(grads, state, params)
@@ -1072,7 +1177,7 @@ def main():
     p.add_argument("--data", default="../bfd_cnf_imsims/data/moments.fits")
     p.add_argument("--flow", default="flows/bulk.eqx")
     p.add_argument("--steps", type=int, default=4000)
-    p.add_argument("--converge", action="store_true",
+    p.add_argument("--converge", action=argparse.BooleanOptionalAction, default=True,
                    help="train until the held-out objective (NLL + jac penalty) stops "
                         "improving (train_loop.fit); --steps is ignored")
     p.add_argument("--check-every", type=int, default=5000,
@@ -1097,19 +1202,22 @@ def main():
                         "[[health-gate-every-stage-and-track-jobs]].")
     p.add_argument("--self-jac-samples", type=int, default=512,
                    help="Batch size for the self-sample penalty (--self-jac-weight).")
-    p.add_argument("--tail-weight", type=float, default=0.0,
+    p.add_argument("--tail-weight", type=float, default=1.0,
                    help="weight of tail_monotone_penalty: the |e| marginal must "
                         "fall monotonically to 0 between the data's max |e| and E_MAX")
     p.add_argument("--tail-samples", type=int, default=1024)
-    p.add_argument("--template-cut", type=float, nargs=2, default=None, metavar=("MF", "MRMF"),
+    p.add_argument("--spin0-tail-weight", type=float, default=1.0,
+                   help="weight of spin0_tail_penalty: no mass past twice the data's spin-0 chart envelope "
+                        "(the base-corner runaway that overflowed the chart, 2026-10-31)")
+    p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="censor templates with measured Mf < MF or Mr/Mf < MRMF (log_p_unselected); "
                         "MUST match across bulk/shear/centroid")
     p.add_argument("--cut-samples", type=int, default=4096,
                    help="model draws per step for --template-cut's log P(unselected)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--batch", type=int, default=1024)
-    p.add_argument("--ema", type=float, default=0.0,
+    p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--batch", type=int, default=16384)
+    p.add_argument("--ema", type=float, default=0.9995,
                    help="EMA decay of the trained params (0 = return the last "
                         "iterate); e.g. 0.9995 averages over the last ~2k steps")
     p.add_argument("--flux-sas", type=_flux_sas, default=None,
@@ -1130,6 +1238,10 @@ def main():
     p.add_argument("--out", default="plots/bulk_corner.png")
     add_net_args(p)
     a = p.parse_args()
+    # 2026-11-06: the settled recipe is the default (FINAL_VALIDATION_RESULTS.md 5.21); "--template-cut 0 0" turns the cut off.
+    a.template_cut = a.template_cut if a.template_cut and any(a.template_cut) else None
+    if a.mode == "train" and a.net_mono_bend is None:
+        a.net_mono_bend = 1   # settled: the monotone spin-2 bend (--mono-bend 0: the free bend)
 
     m = load_moments(a.data)
     m_train, m_val = _split(m)
@@ -1150,7 +1262,8 @@ def main():
                      self_jac_samples=a.self_jac_samples,
                      tail_weight=a.tail_weight, tail_samples=a.tail_samples, cut_samples=a.cut_samples,
                      m_val=m_val if a.converge else None, check_every=a.check_every,
-                     cut=a.template_cut, cov_train=cov_train, cov_val=cov_val)
+                     cut=a.template_cut, cov_train=cov_train, cov_val=cov_val,
+                     spin0_tail_weight=a.spin0_tail_weight)
         mv = m_val[selected(m_val, a.template_cut)] if a.template_cut else m_val
         msg = ""
         if a.template_cut:   # selected fraction: flow vs data, at the val rows' own covariances

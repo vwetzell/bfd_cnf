@@ -95,7 +95,7 @@ def catalogs(a):
         h = {k: hdr[k] for k in ("PIXSCALE", "WTSIGMA", "PSFSIGMA", "NOISESIG",
                                  "PSFE1", "PSFE2", "POPKIND", "IMGNOISE", "SIG_XY")}
         h.update(G1=g1, G2=0.0, SEED=a.seed, CLOSEDLP=os.path.basename(a.flow), NPOP=a.n,
-                 CLOSEDJ=a.jacobian)
+                 CLOSEDJ=a.jacobian, PSRC=bulk.POINT_SOURCE, PSRC_MC=bulk.POINT_SOURCE_MC)
         path = f"{D}/{B.CATALOGS[a.pop][arm]}.fits"
         fitsio.write(path, out, header=h, clobber=True)
         print(f"{arm:5s} g1={g1:+.2f}  wrote {path}  ({bad.sum()} non-finite draws)")

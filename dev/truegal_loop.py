@@ -97,7 +97,8 @@ def main():
         out["badcenter"] = bad
         h = {k: hdr[k] for k in ("PIXSCALE", "WTSIGMA", "PSFSIGMA", "NOISESIG",
                                  "PSFE1", "PSFE2", "POPKIND", "IMGNOISE", "SIG_XY")}
-        h.update(G1=g1, G2=0.0, SEED=a.seed, TRUEGAL=os.path.basename(a.copies), NPOP=n)
+        h.update(G1=g1, G2=0.0, SEED=a.seed, TRUEGAL=os.path.basename(a.copies), NPOP=n,
+                 **{k: hdr[k] for k in ("PSRC", "PSRC_MC") if k in hdr})
         path = f"{D}/{B.CATALOGS[a.pop][arm]}.fits"
         fitsio.write(path, out, header=h, clobber=True)
         print(f"{arm:5s} g1={g1:+.2f}  wrote {path}  ({bad.sum()} undetected/non-finite)")

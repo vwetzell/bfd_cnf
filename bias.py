@@ -112,7 +112,7 @@ import shear
 # `safe_point` lives beside `in_domain` in models/bijections.py: the centroid
 # TRAINING loss needs the identical guard, and the last bug here was one copy
 # of it not learning about a new ceiling.
-from models.bijections import (CentroidShearAdapter, in_domain, in_support, safe_point,
+from models.bijections import (CentroidShearAdapter, check_point_source, in_domain, in_support, safe_point,
                                SigmaXBlockLayer)
 from models.centroid import CentroidMarginalize
 
@@ -133,7 +133,13 @@ _CENTROID_LAYER_TYPES = (CentroidMarginalize, SigmaXBlockLayer)
 # identical draws, and 1 nat is a factor e in a weight.  Measured on this
 # machine: cross-process max |dlog_wt| 1.2 -> 1.4e-3, for 7% throughput.
 # Only the inference path needs this; training noise at TF32 is harmless.
-jax.config.update("jax_default_matmul_precision", "highest")
+# BFD_MATMUL_PRECISION overrides it for precision tests only (dev/tf32_test.sh).
+jax.config.update("jax_default_matmul_precision", os.environ.get("BFD_MATMUL_PRECISION", "highest"))
+# Persistent compilation cache, default ON (2026-11-08): a cache-miss selection-term pass spent 23 s of 70 compiling.
+# Safe for paired science: it moves m1 by 3.5e-7, 10x less than a plain rerun ([[jax-cache-not-bit-identical]]).
+# JAX_COMPILATION_CACHE_DIR (Perlmutter scripts set $SCRATCH/jax_cache) wins.
+if not os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+    jax.config.update("jax_compilation_cache_dir", os.path.expanduser("~/.cache/jax"))
 
 # `BFD_TIMING=1` splits `pqr_streamed`'s inner loop into device and host time,
 # separated by an explicit `jax.block_until_ready` so the blocking `np.asarray`
@@ -433,6 +439,61 @@ CATALOGS = {
     # 2026-10-15: the same with mean PSF e1 +0.15 (0.1508), dev/desv_psfe15.sh.
     "bulgedisc_g2n_1m_desv_psfe1p15": {a: f"targets_bdg2_{b}_1m_desv_psfe1p15" for a, b in
                                        (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-16: the same with the PSF e median / robust sd of real Y6 single-exposure reserve stars, dev/desv_psfy6.sh.
+    "bulgedisc_g2n_1m_desv_psfy6": {a: f"targets_bdg2_{b}_1m_desv_psfy6" for a, b in
+                                    (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-17: closed loop -- drawn from the bw32 flow with the desv rows' conditions, dev/closed_loop_desv.py.
+    "bulgedisc_g2n_1m_desv_closed": {a: f"targets_bdg2_{b}_1m_desv_closed" for a, b in
+                                     (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-17: the desv 1M (seed 3, same galaxies and noise stream) at the templates' single condition --
+    # round PSF 0.40, noise 2.289, no per-galaxy scatter -- dev/desv_fixed.sh.
+    "bulgedisc_g2n_1m_desv_fixed": {a: f"targets_bdg2_{b}_1m_desv_fixed" for a, b in
+                                    (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-20: the same measured with bfd's old Harris window (BFD_WEIGHT=harris), dev/desv_harris.sh.
+    "bulgedisc_g2n_1m_desv_fixedh": {a: f"targets_bdg2_{b}_1m_desv_fixedh" for a, b in
+                                     (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-21: the psfy6 conditions (dev/desv_psfy6.sh) measured with the Harris window -- paired with fixedh.
+    "bulgedisc_g2n_1m_desv_psfy6h": {a: f"targets_bdg2_{b}_1m_desv_psfy6h" for a, b in
+                                     (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-22: bulgedisc_g2m10 (bulge axis off the disc's by N(0, 10 deg)), the 10-21 ../bfd window, targets as
+    # desv_fixed / desv_psfy6 (seed 3) -- dev/desv_m10.sh; templates m10v (DES depth, per-template PSF).
+    "bulgedisc_g2m10_1m_desv_fixed": {a: f"targets_bdg2m10_{b}_1m_desv_fixed" for a, b in
+                                      (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    "bulgedisc_g2m10_1m_desv_psfy6": {a: f"targets_bdg2m10_{b}_1m_desv_psfy6" for a, b in
+                                      (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-23: aligned bulgedisc_g2 under the 10-21 window (dev/desv_bdg2w.sh), control for m10
+    "bulgedisc_g2w_1m_desv_fixed": {a: f"targets_bdg2w_{b}_1m_desv_fixed" for a, b in
+                                      (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    "bulgedisc_g2w_1m_desv_psfy6": {a: f"targets_bdg2w_{b}_1m_desv_psfy6" for a, b in
+                                      (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-25: closed loop from the bw32wg_s6 flow with the bdg2w fixed rows' conditions (dev/closed_loop_desv.py)
+    "bulgedisc_g2w_1m_desv_closed": {a: f"targets_bdg2w_{b}_1m_desv_closed" for a, b in
+                                     (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-25: truth = deep-template bw32nwg flow, solved by the DES-depth bw32wg flow (deconvolution test)
+    "bulgedisc_g2w_1m_desv_closednw": {a: f"targets_bdg2w_{b}_1m_desv_closednw" for a, b in
+                                       (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-25: closednw regenerated with the exact model (--no-kernel-g --deconvolve-sigmax), step-1 D1/D2 test
+    "bulgedisc_g2w_1m_desv_closednw2": {a: f"targets_bdg2w_{b}_1m_desv_closednw2" for a, b in
+                                        (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-26: more closednw2 realisations (closednw3 seed 13, closednw4 seed 14), real-vs-closed gap fluctuation test (section 12.17)
+    "bulgedisc_g2w_1m_desv_closednw3": {a: f"targets_bdg2w_{b}_1m_desv_closednw3" for a, b in
+                                        (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    "bulgedisc_g2w_1m_desv_closednw4": {a: f"targets_bdg2w_{b}_1m_desv_closednw4" for a, b in
+                                        (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-10-27: closednw2's galaxies and noise (seed 11) at g = +-0.01 and +-0.05: O(g^2) part of the closed-loop floor
+    "bulgedisc_g2w_1m_desv_closednw2g01": {a: f"targets_bdg2w_{b}_1m_desv_closednw2g01" for a, b in
+                                           (("plus", "g1p01"), ("minus", "g1m01"), ("zero", "g0"))},
+    "bulgedisc_g2w_1m_desv_closednw2g05": {a: f"targets_bdg2w_{b}_1m_desv_closednw2g05" for a, b in
+                                           (("plus", "g1p05"), ("minus", "g1m05"), ("zero", "g0"))},
+    # 2026-10-27: more real desv_fixed realisations (render seeds 4, 5, 6; seed 3 is desv_fixed): is real wgd's
+    # g -> 0 bias (+1.38 +/- 0.56) a catalog fluctuation?
+    **{f"bulgedisc_g2w_1m_desv_fixeds{k}": {a: f"targets_bdg2w_{b}_1m_desv_fixeds{k}" for a, b in
+                                             (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))} for k in range(4, 11)},
+    # 2026-10-27 final validation (FINAL_VALIDATION_PLAN.md 3.2): seeds 7-10 above, and for seeds 7, 8 the same galaxies
+    # and noise at g2 = +-0.02 (solve with BFD_G_AXIS=2) and at g1 = +-0.05 (solve with --g 0.05) -- dev/nersc/final_targets.sh.
+    **{f"bulgedisc_g2w_1m_desv_fixeds{k}{v}": {a: f"targets_bdg2w_{b}_1m_desv_fixeds{k}" for a, b in
+                                                (("plus", p), ("minus", m), ("zero", "g0"))}
+       for k in (7, 8) for v, p, m in (("g2", "g2p02", "g2m02"), ("g05", "g1p05", "g1m05"))},
     # 8 more closed-loop populations (seed 12), for the real-catalog-sized
     # chunk scatter -- same script.
     # sn8r closed loops from the cv2 s0 flow (dev/closed_loop.py, REAL_POP=bulgedisc_g2n_176k_sn8r);
@@ -485,6 +546,19 @@ TRAIN_DATA = {
     "bulgedisc_g2n_1m_desv": "moments_bulgedisc_g2_bdg2d.fits",
     "bulgedisc_g2n_1m_desv_psfe1p05": "moments_bulgedisc_g2_bdg2d.fits",
     "bulgedisc_g2n_1m_desv_psfe1p15": "moments_bulgedisc_g2_bdg2d.fits",
+    "bulgedisc_g2n_1m_desv_psfy6": "moments_bulgedisc_g2_bdg2d.fits",
+    "bulgedisc_g2n_1m_desv_closed": "moments_bulgedisc_g2_bdg2d.fits",
+    "bulgedisc_g2n_1m_desv_fixed": "moments_bulgedisc_g2_bdg2d.fits",
+    "bulgedisc_g2w_1m_desv_fixed": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closed": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw2": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw3": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw4": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw2g01": "moments_bulgedisc_g2_bdg2w.fits",
+    "bulgedisc_g2w_1m_desv_closednw2g05": "moments_bulgedisc_g2_bdg2w.fits",
+    **{f"bulgedisc_g2w_1m_desv_fixeds{k}": "moments_bulgedisc_g2_bdg2w.fits" for k in range(4, 11)},
+    **{f"bulgedisc_g2w_1m_desv_fixeds{k}{v}": "moments_bulgedisc_g2_bdg2w.fits" for k in (7, 8) for v in ("g2", "g05")},
     "bulgedisc": "moments.fits", "bulgedisc_noisy": "moments.fits",
     "bulgedisc_deep": "moments.fits",
     "bulgedisc_deep_v2": "moments_bulgedisc_v2.fits",
@@ -739,7 +813,8 @@ def log_conv_is_taylor(tl, base, m_i, draws, log_wt, g, sigma_x, ok):
     taken out of the g-autodiff (2026-10-16: 2.8x faster, 4x less memory on
     bw32, `dev/hess_modes.py`; Q, R agree to float32 roundoff).
 
-    The adapter is exactly linear in g, x1 = x0 + W(x0) g, and the shear layer
+    The adapter is exactly linear in g, x1 = x0 + W(x0) g (with `--adapter-order2` exactly quadratic,
+    + g.Ra(x0).g/2, Ra added to Rh), and the shear layer
     exactly quadratic, y = x1 + Q(x1) g + g.R(x1).g / 2, so to second order
         y = x0 + V g + g.Rh.g / 2,  V = W + Q,  Rh_iab = R_iab + C_iab + C_iba,
         C_iab = dQ_ia/dx_j W_jb,
@@ -757,16 +832,23 @@ def log_conv_is_taylor(tl, base, m_i, draws, log_wt, g, sigma_x, ok):
     def pre(x0):
         if ad is None:
             W, K = jnp.zeros((5, 2), x0.dtype), jnp.zeros((2, 5, 5), x0.dtype)
+            Ra, K2 = jnp.zeros((5, 2, 2), x0.dtype), jnp.zeros((2, 2, 5, 5), x0.dtype)
         else:
-            w = lambda z, a: ad._w(z, jnp.concatenate([E[a], sigma_x]))
-            W = jnp.stack([w(x0, 0), w(x0, 1)], -1)
-            K = jnp.stack([jax.jacfwd(w)(x0, 0), jax.jacfwd(w)(x0, 1)])
+            # w(x, g) is EXACTLY quadratic in g (linear without `--adapter-order2`), so its g-derivatives at 0 give it in
+            # full: w = W g + g.Ra.g / 2, dw/dx = K.g + g.K2.g / 2 (2026-11-05: read by derivative, not as w at unit g,
+            # which would fold the second-order coefficients into W)
+            w = lambda z, gg: ad._w(z, jnp.concatenate([gg, sigma_x]))
+            g0 = jnp.zeros(2, x0.dtype)
+            W = jax.jacfwd(lambda gg: w(x0, gg))(g0)                                     # (5, 2)
+            Ra = jax.jacfwd(jax.jacfwd(lambda gg: w(x0, gg)))(g0)                        # (5, 2, 2)
+            K = jnp.moveaxis(jax.jacfwd(lambda z: jax.jacfwd(lambda gg: w(z, gg))(g0))(x0), 1, 0)        # (2, 5, 5)
+            K2 = jnp.moveaxis(jax.jacfwd(lambda z: jax.jacfwd(jax.jacfwd(lambda gg: w(z, gg)))(g0))(x0), (1, 2), (0, 1))   # (2, 2, 5, 5)
         (Q, R), (A, dR) = sh.response_tensors(x0), jax.jacfwd(sh.response_tensors)(x0)
         divQ = lambda z: jnp.einsum("iai->a", jax.jacfwd(lambda u: sh.response_tensors(u)[0])(z))
         D = jax.vmap(lambda v: jax.jvp(divQ, (x0,), (v,))[1], in_axes=1, out_axes=1)(W)
         C = jnp.einsum("iaj,jb->iab", A, W)
         T2 = jnp.einsum("iabi->ab", dR) - jnp.einsum("iaj,jbi->ab", A, A) + D + D.T
-        return W + Q, R + C + C.transpose(0, 2, 1), jnp.einsum("iai->a", A), T2, K
+        return W + Q, R + C + C.transpose(0, 2, 1) + Ra, jnp.einsum("iai->a", A), T2, K, K2
 
     def bulk_lp(y):
         tot = 0.0
@@ -775,10 +857,10 @@ def log_conv_is_taylor(tl, base, m_i, draws, log_wt, g, sigma_x, ok):
             tot = tot + ld
         return tot + base.log_prob(y)
 
-    V, Rh, t1, T2, K = jax.vmap(pre)(x)
+    V, Rh, t1, T2, K, K2 = jax.vmap(pre)(x)
     y = x + V @ g + 0.5 * jnp.einsum("siab,a,b->si", Rh, g, g)
     lp = (jax.vmap(bulk_lp)(y) + t1 @ g + 0.5 * jnp.einsum("sab,a,b->s", T2, g, g)
-          + jnp.linalg.slogdet(jnp.eye(5) + jnp.einsum("saij,a->sij", K, g))[1])
+          + jnp.linalg.slogdet(jnp.eye(5) + jnp.einsum("saij,a->sij", K, g) + 0.5 * jnp.einsum("sabij,a,b->sij", K2, g, g))[1])
     # flowjax's own rule (`AbstractTransformed._log_prob`): NaN = outside the
     # transform's support = -inf.  Without it a bulk log-det NaN far off the
     # templates (z2 ~ 5) poisoned the whole target: 6% of targets lost.
@@ -1273,6 +1355,8 @@ def g0_proposal(flow):
     `log_prob` no longer runs `slogdet(jacfwd(...))` of both (2026-10-16).
     Keeps the `SupportedFlow` wrapper (support indicator, floor)."""
     inner = flow.flow if isinstance(flow, bulk.SupportedFlow) else flow
+    if not hasattr(inner, "bijection"):   # a non-flow proposal (tests' analytic Gaussians): nothing to peel
+        return flow
     bij = inner.bijection.bijection.bijections
     keep = [b for b in bij if not isinstance(b, (CentroidShearAdapter, shear.ShearResponse))]
     if len(keep) == len(bij):
@@ -1280,6 +1364,18 @@ def g0_proposal(flow):
     inner = eqx.tree_at(lambda f: f.bijection, inner, Invert(Chain(keep)))
     return (eqx.tree_at(lambda f: f.flow, flow, inner)
             if isinstance(flow, bulk.SupportedFlow) else inner)
+
+
+def split_g(flow):
+    """`(pre, post)`, `flow.bijection.transform(z, c) == post(pre(z, c), c)`, with `pre` (base -> bulk -> chart) not
+    reading g and `post` the data-side layers from the shear layer out (shear, adapter, centroid).  The selection
+    terms' stencil maps the same base draws at 9 shears; split, the bulk and its spin-2 bisection run once per chunk
+    instead of 9 times (2026-10-27).  Same layers in the same order on the same inputs: exact."""
+    inner = flow.flow if isinstance(flow, bulk.SupportedFlow) else flow
+    bij = inner.bijection.bijection.bijections            # data -> base order
+    k = 1 + max(i for i, b in enumerate(bij) if isinstance(b, (CentroidShearAdapter, shear.ShearResponse)))
+    head, tail = Chain(bij[:k]), Chain(bij[k:])
+    return tail.inverse, head.inverse
 
 
 def split_centroid(flow):
@@ -1340,6 +1436,8 @@ def split_centroid(flow):
     g_blind = isinstance(bij[1], SigmaXBlockLayer) and bij[1].g_blind
     if bij[1].cond_shape[-1] >= 5 and not g_blind:
         return flow, None
+    if g_blind and bij[1].vel is not None:   # B(x) g, linear in g: needs its own hoisted terms (not built yet)
+        raise NotImplementedError("split_centroid: SigmaXBlockLayer.vel (--sx-cancel) is not supported by bias.py yet")
     rest = Invert(Chain(list(bij[2:])).merge_chains())
     # Both halves are g-independent here -- the chart is a fixed
     # reparametrisation and the centroid layer reads only Sigma_X out of
@@ -2367,7 +2465,7 @@ def pqr_streamed(flow, m, cov, samples, alpha, seed, sigma_x=None,
         if _PROF is not None:
             _bi = i // batch
             if _bi == _PROF[0]:
-                jax.profiler.start_trace(_PROF[2])
+                jax.profiler.start_trace(_PROF[2], create_perfetto_trace=True)
             if _bi == _PROF[1]:
                 jax.block_until_ready(q_out[-1] if q_out else None)
                 jax.profiler.stop_trace()
@@ -2504,6 +2602,8 @@ def pqr_streamed(flow, m, cov, samples, alpha, seed, sigma_x=None,
                                               or gauge != "prior") else None)
             if support_cut is not None:
                 bad = ~bulk.selected(d_raw, support_cut)
+                if E_CUT is not None:
+                    bad = bad | (jnp.hypot(d_raw[..., 2], d_raw[..., 3]) >= E_CUT * d_raw[..., 1])
                 n_unsup = n_unsup + bad.sum()   # on device: int() here drained the pipeline per chunk
                 lw = jnp.where(bad, -jnp.inf, lw)
                 if ok_raw is not None:
@@ -2615,7 +2715,7 @@ def pqr_streamed(flow, m, cov, samples, alpha, seed, sigma_x=None,
         print(f"    {n_empty} targets had no draw with any weight; "
               f"they contribute nothing", flush=True)
     if support_cut is not None:
-        print(f"    --template-cut: zeroed {int(n_unsup)} draws below the cut "
+        print(f"    --template-cut{'' if E_CUT is None else f' + --e-cut {E_CUT}'}: zeroed {int(n_unsup)} draws below the cut "
               f"({int(n_unsup) / max(len(m) * samples, 1):.1e} of all)", flush=True)
     if n_fallback:
         # One chunk holds nearly all of this target's weight, so the delete-one
@@ -2675,6 +2775,11 @@ def window_mask(m, size, flux):
     """
     m = np.asarray(m)
     r = m[:, 1] / m[:, 0]
+    if WINDOW_INV is not None:   # the size cut acts on S = r0 + (r - r0) (D0/Mf)^p (see WINDOW_INV)
+        if WINDOW_TAPER_M0 is not None:
+            raise SystemExit("--window-inv does not support --window-taper-m0")
+        r0, pw, d0 = WINDOW_INV
+        r = r0 + (r - r0) * (d0 / np.where(m[:, 0] > 0, m[:, 0], d0)) ** pw   # Mf <= 0 is outside any flux window
     if WINDOW_TAPER is None:
         return (r > size[0]) & (r < size[1]) & (m[:, 0] > flux[0]) & (m[:, 0] < flux[1])
     # Tapered: each edge a Gaussian-CDF ramp, w = Pr[lo < r - ts e < hi] *
@@ -2682,8 +2787,27 @@ def window_mask(m, size, flux):
     # copy of (r, Mf), which is what `window_prob` integrates.  Float weights.
     from scipy.stats import norm
     ts, tf = WINDOW_TAPER
-    return ((norm.cdf((r - size[0]) / ts) - norm.cdf((r - size[1]) / ts))
-            * (norm.cdf((m[:, 0] - flux[0]) / tf) - norm.cdf((m[:, 0] - flux[1]) / tf)))
+    if WINDOW_TAPER_M0 is None:
+        return ((norm.cdf((r - size[0]) / ts) - norm.cdf((r - size[1]) / ts))
+                * (norm.cdf((m[:, 0] - flux[0]) / tf) - norm.cdf((m[:, 0] - flux[1]) / tf)))
+    # flux-scaled size taper (tau = 0 -> a hard step) and a hard low-flux edge
+    tau = np.sqrt(size_tau2(m[:, 0]))
+    ramp = lambda d: np.where(tau > 0, norm.cdf(d / np.maximum(tau, 1e-300)), (d > 0).astype(float))
+    return ((ramp(r - size[0]) - ramp(r - size[1]))
+            * ((m[:, 0] > flux[0]) - norm.cdf((m[:, 0] - flux[1]) / tf)))
+
+
+def size_tau2(mf):
+    """Squared Mr/Mf taper width at flux `mf`.  With --window-taper-m0 M0 it is
+    ts^2 max(1 - (M0/Mf)^2, 0): zero below M0, so the target noise sigma(Mr/Mf)
+    ~ s/Mf alone smooths the faint edge, and sqrt(sigma^2 + tau^2) = ts above it
+    when ts = s/M0 -- the total never drops below its value at M0.  Squared so
+    the max has no sqrt-at-zero gradient."""
+    ts = WINDOW_TAPER[0]
+    if WINDOW_TAPER_M0 is None:
+        return ts ** 2
+    x = 1.0 - (WINDOW_TAPER_M0 / mf) ** 2
+    return ts ** 2 * (jnp.maximum(x, 0.0) if isinstance(x, jax.Array) else np.maximum(x, 0.0))
 
 
 # ponytail: module switch set by --window-taper, read at trace time like WINDOW_JAC.
@@ -2694,6 +2818,13 @@ def window_mask(m, size, flux):
 # estimator stays exact: it is linear in the selection indicator, so w replaces
 # it in sum w q, sum w r, P_s = E[F_w] and N_ns = N - sum w.
 WINDOW_TAPER = None
+# --window-taper-m0: None, or M0 for the flux-scaled size taper + hard low-flux edge (`size_tau2`).
+WINDOW_TAPER_M0 = None
+# --window-inv R0 P D0 (2026-11-07, GAUSSIAN_TOY_DERIVATION.md §7, diagnostic): None, or the size cut (and its taper,
+# in the same units) acts on S = R0 + (Mr/Mf - R0) (D0/Mf)^P instead of Mr/Mf.  P = 0 is the ordinary window.  With
+# (R0, P) fitted so S does not migrate under shear (dev/j0b_local/zeromig/migration.py), a window bounded in S has no
+# population-error edge flux.  At fixed Mf' the cut is still linear in Mr', so `window_prob`'s quadrature is unchanged.
+WINDOW_INV = None
 
 
 # ponytail: module switch set by --window-jacobian, read at trace time; thread
@@ -2710,6 +2841,12 @@ WINDOW_JAC = "full"
 # density, is `window_prob(jac="full")` -- exactly, given Tr(B C_M) = 0.
 # Measured on the sn8 varobs s0 layer: +0.0100 +/- 0.0002 in m1, paired.
 TARGET_JAC = True
+# 2026-11-01 (--e-cut): target draws with |e| = |M1 + i M2| / Mr >= E_CUT get zero prior weight, alongside
+# --template-cut.  Past every template's |e| (bdg2w sets: max 0.73-0.76) the flow is unconstrained, and J0 s8's R
+# spikes were 1-5 draws at |e| 0.82-0.92 (FINAL_VALIDATION_RESULTS.md 5.20).  Exact where the true prior is 0 there.
+# ponytail: target side only -- flow samples past 0.80 are <~1e-6 of the prior (tail gate), so the selection terms
+#   are left as they are (and their cache key with them); give them the same cut if a flow ever puts mass there.
+E_CUT = None
 
 
 def _log_jac(d):
@@ -2771,6 +2908,8 @@ def window_prob(m, cov, size, flux, nodes=64, jac=None):
             f"flux={flux}: the ratio cut is linearised as size*Mf' vs Mr', "
             f"which inverts once Mf' can go negative.  Pass --window-flux with "
             f"a non-negative lower bound.")
+    if WINDOW_INV is not None and nodes == 64:
+        nodes = 256   # the tilted S cut is a ~0.1-sigma step in Mf': 64 nodes err by 3e-3, 256 by 1e-12 (test_window_inv)
     if nodes == 64:
         x, w = _GL_NODES, _GL_WEIGHTS
     else:
@@ -2795,12 +2934,16 @@ def window_prob(m, cov, size, flux, nodes=64, jac=None):
         f_lo, f_hi = flux
     else:   # integrate past the soft flux edges (6 tau), never below Mf' = 0
         f_lo, f_hi = max(flux[0] - 6 * taper[1], 0.0), flux[1] + 6 * taper[1]
+        if WINDOW_TAPER_M0 is not None:
+            f_lo = flux[0]           # hard low-flux edge
     t0 = jnp.clip((f_lo - Mf) / sf, -8.0, 8.0)
     t1 = jnp.clip((f_hi - Mf) / sf, -8.0, 8.0)
 
     u = 0.5 * (t1 + t0)[..., None] + 0.5 * (t1 - t0)[..., None] * x
     Mfp = Mf[..., None] + col(sf) * u
     mur = Mr[..., None] + col(rho) * col(sr) * u
+    # --window-inv: S < c  <=>  Mr' < Mf' (r0 + (c - r0) kv), kv = (Mf'/D0)^p; the S taper is kv times wider in r
+    r0v, kv = (0.0, 1.0) if WINDOW_INV is None else (WINDOW_INV[0], (Mfp / WINDOW_INV[2]) ** WINDOW_INV[1])
     if taper is None:
         wf, st = 1.0, col(sc)
     else:
@@ -2810,8 +2953,9 @@ def window_prob(m, cov, size, flux, nodes=64, jac=None):
         # z of Mr' itself is kappa zeta + sqrt(1 - kappa^2) xi on the cut
         # variable zeta, kappa = sc / st (used by the J moments below).
         ncdf = jax.scipy.stats.norm.cdf
-        wf = (ncdf((Mfp - flux[0]) / taper[1]) - ncdf((Mfp - flux[1]) / taper[1]))
-        st = jnp.sqrt(col(sc) ** 2 + (taper[0] * Mfp) ** 2)
+        lo = 1.0 if WINDOW_TAPER_M0 is not None else ncdf((Mfp - flux[0]) / taper[1])
+        wf = lo - ncdf((Mfp - flux[1]) / taper[1])
+        st = jnp.sqrt(col(sc) ** 2 + size_tau2(Mfp) * (Mfp * kv) ** 2)
 
     def lin(coef):
         # `coef * Mfp` is a genuine 0 * inf trap in the GRADIENT when `coef`
@@ -2825,7 +2969,7 @@ def window_prob(m, cov, size, flux, nodes=64, jac=None):
             return jnp.full_like(mur, -jnp.inf)
         if np.isposinf(coef):
             return jnp.full_like(mur, jnp.inf)
-        return (coef * Mfp - mur) / st
+        return (Mfp * (r0v + (coef - r0v) * kv) - mur) / st
 
     a, b = lin(size[0]), lin(size[1])
     D = jax.scipy.stats.norm.cdf(b) - jax.scipy.stats.norm.cdf(a)
@@ -2875,8 +3019,81 @@ def window_prob(m, cov, size, flux, nodes=64, jac=None):
     return jnp.where(t1 <= t0, 0.0, FJ)
 
 
+def sel_is(z):
+    """BFD_SEL_IS=s (2026-10-27, test): draw the selection terms' base sample from N(0, s^2 I) instead of
+    N(0, I) -- more draws in the bright/large tails where R_s is decided -- and return the importance
+    weights p(z)/q(z).  Unset: (z, None), the plain sample.  The flow density is untouched, so the
+    estimand is unchanged."""
+    s = float(os.environ.get("BFD_SEL_IS", 0) or 0)
+    if not s:
+        return z, None
+    z = z * s
+    r2 = np.sum(np.asarray(z, np.float64) ** 2, axis=-1)
+    w = s ** z.shape[-1] * np.exp(-0.5 * r2 * (1.0 - 1.0 / s ** 2))
+    print(f"  BFD_SEL_IS={s}: base widened, importance-weight ESS {w.sum() ** 2 / (w ** 2).sum() / len(w):.3f} of draws")
+    return z, w
+
+
+SEL_CACHE_VERSION = 1   # bump whenever selection_terms' estimand or its inputs' meaning changes
+
+
+def cached_selection_terms(cache_dir, parts, run):
+    """`run()` (a `selection_terms` call), memoised in `cache_dir` under a sha256 of `parts`: every input the result
+    depends on, arrays by value.  P_s, Q_s, R_s depend only on the flow, its base draws, the draws' conditions and the
+    window -- not on the target catalog -- so one flow's solves of several realisations share them (bit-identical
+    across realisations, 2026-10-27).  A hit replays the lines `run` printed.  Written via a temp file and rename, so
+    concurrent solves that miss together just both compute."""
+    import hashlib, io, sys
+    h = hashlib.sha256()
+    for p in parts:
+        if isinstance(p, (np.ndarray, jax.Array)):
+            p = np.ascontiguousarray(np.asarray(p))
+            h.update(f"{p.dtype}{p.shape}".encode())
+            h.update(p.tobytes())
+        else:
+            h.update(repr(p).encode())
+    f = os.path.join(cache_dir, f"selterms_{h.hexdigest()[:32]}.npz")
+    os.makedirs(cache_dir, exist_ok=True)
+    try:   # one computer per key: the 4 shards of a job reach this together; the others wait for its file
+        os.close(os.open(f + ".lock", os.O_CREAT | os.O_EXCL))
+        locked = True
+    except FileExistsError:
+        locked = False
+        t0 = time.time()
+        while not os.path.exists(f) and os.path.exists(f + ".lock") and time.time() - t0 < 3600:
+            time.sleep(5)
+    if os.path.exists(f):
+        if locked:
+            os.remove(f + ".lock")
+        z = np.load(f)
+        print(str(z["log"]), end="")
+        print(f"  selection terms: cache hit {f}")
+        return np.float64(z["ps"]), z["qs"], z["rs"], z["qs_err"]
+
+    out, tee = sys.stdout, io.StringIO()
+
+    class Both:
+        def write(self, s):
+            out.write(s); tee.write(s)
+
+        def flush(self):
+            out.flush()
+    sys.stdout = Both()
+    try:
+        ps, qs, rs, qs_err = run()
+        tmp = f"{f}.{os.getpid()}.tmp.npz"
+        np.savez(tmp, ps=ps, qs=qs, rs=rs, qs_err=qs_err, log=tee.getvalue())
+        os.replace(tmp, f)
+    finally:
+        sys.stdout = out
+        if locked:   # a crash frees the waiters, which then compute it themselves
+            os.remove(f + ".lock")
+    print(f"  selection terms: cached {f}")
+    return ps, qs, rs, qs_err
+
+
 def selection_terms(draw, z, cov, size, flux, batch=16384, fd=None,
-                    kind="draw", density=None):
+                    kind="draw", density=None, weights=None, support_cut=None, split=None):
     """(P_s, Q_s, R_s, Q_s_err) -- eq. (40)'s selection probability and its
     first two shear derivatives at g = 0, as float64 (), (2,), (2, 2), (2,).
 
@@ -3030,7 +3247,13 @@ def selection_terms(draw, z, cov, size, flux, batch=16384, fd=None,
         # estimand -- `F` is bounded, so no autodiff-through-a-mask problem.
         @eqx.filter_jit
         def raw(z_chunk, cov_chunk):
-            ms = [draw(g, z_chunk) for g in stencil]
+            # `split` = (pre, post), draw(g, z) == post(g, pre(z)) with `pre` g-independent (`split_g`): the
+            # g-independent part of the map runs once for the 9 stencil points.
+            if split is None:
+                ms = [draw(g, z_chunk) for g in stencil]
+            else:
+                u = split[0](z_chunk)
+                ms = list(jax.vmap(lambda g: split[1](g, u))(jnp.stack(stencil)))   # one traced copy, not 9
             fin = jnp.all(jnp.stack([jnp.isfinite(m).all(-1) for m in ms]), 0)
             Fs = jnp.stack([jnp.where(fin, window_prob(jnp.where(fin[:, None], m, 1.0),
                                                         cov_chunk, size, flux), 0.0)
@@ -3039,13 +3262,38 @@ def selection_terms(draw, z, cov, size, flux, batch=16384, fd=None,
 
         h = fd
         s = np.zeros(9)                      # sums of the 9 stencil F's
-        r00_top, m_top, w_acc, qs_chunks = 0.0, None, 0, []
+        tops, w_acc, qs_chunks = [(0.0, None)] * 3, 0, []    # (max |per-draw r_k|, its m) for R_s 11, 22, 12
+        n_unphys, f_lo, f_hi = 0, np.inf, -np.inf
+        # 2026-10-27: `weights` = importance weights p(z)/q(z) of draws z ~ q (BFD_SEL_IS, a widened
+        # base), self-normalised over the kept draws exactly as the unweighted count is.
+        wts = None if weights is None else np.asarray(weights, np.float64)
+        launch = lambda i: raw(jnp.asarray(z[i:i + batch]), cov[i:i + batch] if cov3 else cov)
+        nxt = launch(0)
         for i in range(0, n, batch):
-            cov_chunk = cov[i:i + batch] if cov3 else cov
-            Fs, fin, ms = (np.asarray(v, np.float64)
-                           for v in raw(jnp.asarray(z[i:i + batch]), cov_chunk))
+            # dispatch the next chunk before blocking on this one: the GPU maps chunk i + 1 while the host
+            # masks, density-tests and sums chunk i (same chunks, same order of accumulation)
+            cur = nxt
+            if i + batch < n:
+                nxt = launch(i + batch)
+            Fs, fin, ms = (np.asarray(v, np.float64) for v in cur)
             m0 = ms[0]
             ok = fin.astype(bool)
+            # Physical at EVERY stencil point (Mf > 0 and J > 0, i.e. |e| < 1: the templates' own cull
+            # rule).  window_prob's |J| ratio divides by J(M^G), so F is a probability only for J > 0;
+            # a draw at |e| -> 1 gave F ~ 1/(1 - |e|^2), sign-flipped past it, and alone set R_s
+            # (bw32mr_s6: R_s12 = 1.94, R_s11 = -35, 2026-10-23).
+            ph = np.all([(np.nan_to_num(mk[:, 0]) > 0) & bulk.physical(np.nan_to_num(mk)) for mk in ms], axis=0)
+            n_unphys += int((ok & ~ph).sum())
+            ok &= ph
+            if support_cut is not None:
+                # 2026-10-27: the flow's shape below --template-cut is unconstrained (censored), and the
+                # target side gives those draws zero weight (pqr_streamed support_cut).  Here they get
+                # F = 0 at every stencil point but STAY in the denominator: the censored mass (~1/3 of
+                # the prior, mostly Mf < 1200) is real population that cannot reach the window, so P_s
+                # stays a fraction of the whole population, as N_ns is.  Tested on the g = 0 draw, so
+                # the subset is fixed across the stencil.  A widened base (BFD_SEL_IS) reached a draw at
+                # Mr/Mf 3e-4 with F = 5919 that alone set R_s12.
+                Fs[:, ~np.asarray(bulk.selected(np.nan_to_num(m0), support_cut))] = 0.0
             if density is not None:
                 sane = np.zeros_like(ok)
                 # Support at EVERY stencil point, as finiteness above: a draw in
@@ -3054,18 +3302,24 @@ def selection_terms(draw, z, cov, size, flux, batch=16384, fd=None,
                 # Mf ~ 20-100, below every template, whose shear transport
                 # collapses the moments to ~1e-40 at one stencil point; the
                 # |J| ratio's 1/J(M^G) then gave F ~ 1e30 and R_s ~ 1e25.
-                sane[ok] = np.all([in_support_density(mk[ok], density) for mk in ms], axis=0)
+                sane[ok] = in_support_density_stencil([mk[ok] for mk in ms], density)
                 n_guarded += int(ok.sum() - sane.sum())
                 ok = sane
             n_dropped += int((~ok).sum())
             Fs = Fs[:, ok]
-            s += Fs.sum(1)
-            w_acc += Fs.shape[1]
-            qs_chunks.append(np.array([Fs[1] - Fs[2], Fs[3] - Fs[4]]).mean(1) / (2 * h))
-            r00 = (Fs[1] - 2 * Fs[0] + Fs[2]) / h ** 2
-            if r00.size and np.abs(r00).max() > r00_top:
-                j = int(np.argmax(np.abs(r00)))
-                r00_top, m_top = float(np.abs(r00[j])), m0[ok][j]
+            wk = np.ones(Fs.shape[1]) if wts is None else wts[i:i + batch][ok]
+            s += Fs @ wk
+            w_acc += wk.sum()
+            qs_chunks.append(np.array([Fs[1] - Fs[2], Fs[3] - Fs[4]]) @ wk / max(wk.sum(), 1e-300) / (2 * h))
+            if Fs.size:
+                f_lo, f_hi = min(f_lo, Fs.min()), max(f_hi, Fs.max())
+            # per-draw second differences of all three R_s components, for the concentration check
+            for k, rk in enumerate(((Fs[1] - 2 * Fs[0] + Fs[2]) / h ** 2, (Fs[3] - 2 * Fs[0] + Fs[4]) / h ** 2,
+                                    (Fs[5] - Fs[6] - Fs[7] + Fs[8]) / (4 * h ** 2))):
+                rk = rk * wk
+                if rk.size and np.abs(rk).max() > tops[k][0]:
+                    j = int(np.argmax(np.abs(rk)))
+                    tops[k] = (float(np.abs(rk[j])), m0[ok][j])
         P = s / w_acc
         ps = P[0]
         qs = np.array([P[1] - P[2], P[3] - P[4]]) / (2 * h)
@@ -3076,15 +3330,24 @@ def selection_terms(draw, z, cov, size, flux, batch=16384, fd=None,
         qs_err = (qs_stack.std(axis=0, ddof=1) / np.sqrt(len(qs_stack))
                   if len(qs_stack) > 1 else np.zeros(2))
         if n_dropped:
-            print(f"  selection_terms: dropped {n_dropped}/{n} non-finite/"
-                  f"low-density prior draws ({n_dropped / n:.1e})")
-        share = r00_top / (w_acc * abs(rs[0, 0])) if rs[0, 0] else np.inf
-        print(f"  selection_terms (fd h={h}): top draw share of R_s11 {share:.2e}")
-        if share > 0.05:
-            print(f"  WARNING: one {kind} carries {share:.0%} of R_s11 "
-                  f"(Mf = {m_top[0]:.4g}, Mr/Mf = {m_top[1] / m_top[0]:.4g})")
+            print(f"  selection_terms: dropped {n_dropped}/{n} non-finite/unphysical/"
+                  f"low-density prior draws ({n_dropped / n:.1e}; unphysical {n_unphys})")
+        # shares against the diagonal scale: R_s12 is ~0 by isotropy, so its own value is no yardstick
+        scale = (abs(rs[0, 0]), abs(rs[1, 1]), 0.5 * (abs(rs[0, 0]) + abs(rs[1, 1])))
+        shares = [t / (w_acc * c) if c else np.inf for (t, _), c in zip(tops, scale)]
+        print(f"  selection_terms (fd h={h}): top draw share of R_s11 {shares[0]:.2e}, "
+              f"R_s22 {shares[1]:.2e}, R_s12 {shares[2]:.2e}; F in [{f_lo:.4g}, {f_hi:.4g}]")
+        for lab, sh, (_, mt) in zip(("R_s11", "R_s22", "R_s12"), shares, tops):
+            if sh > 0.05:
+                e_ = np.hypot(mt[2], mt[3]) / mt[1]
+                print(f"  WARNING: one {kind} carries {sh:.0%} of {lab} "
+                      f"(Mf = {mt[0]:.4g}, Mr/Mf = {mt[1] / mt[0]:.4g}, |e| = {e_:.4g}, Mc/Mr = {mt[4] / mt[1]:.4g})")
+        if f_lo < -1e-3 or f_hi > 1 + 1e-3:
+            print(f"  WARNING: window weight F outside [0, 1] on kept draws: [{f_lo:.4g}, {f_hi:.4g}]")
         return np.float64(ps), qs, rs, qs_err
 
+    if weights is not None:
+        raise NotImplementedError("selection_terms weights: --window-fd path only")
     for i in range(0, n, batch):
         z_chunk = jnp.asarray(z[i:i + batch])
         cov_chunk = cov[i:i + batch] if cov3 else cov
@@ -3294,6 +3557,32 @@ def in_support_density(m, density):
     return out
 
 
+def in_support_density_stencil(ms, density):
+    """`np.all([in_support_density(m, density) for m in ms], 0)`, exactly, for a stencil whose points `ms[1:]` are small
+    moves of `ms[0]`.  A k-th-neighbour distance is 1-Lipschitz, so a point that moved by `d` (standardised invariants)
+    from one at distance `d0` is inside if `d0 + d <= cutoff` and outside if `d0 - d > cutoff`; only the rest are
+    queried (a 1e-9 relative margin covers rounding).  Nine tree queries per draw were 104 s of the 200 s selection
+    terms (2026-10-27); this is about one."""
+    tree, scale, cutoff, k = density
+    xs = [_shape_invariants(m) / scale for m in ms]
+    fin = np.all([np.isfinite(x).all(-1) for x in xs], axis=0)   # non-finite anywhere: out, as in_support_density
+    out = np.zeros(len(xs[0]), bool)
+    if not fin.any():
+        return out
+    x0 = xs[0][fin]
+    d0 = tree.query(x0, k=k, workers=-1)[0][:, -1]
+    ok, eps = d0 <= cutoff, 1e-9 * cutoff
+    for x in xs[1:]:
+        x = x[fin]
+        d = np.linalg.norm(x - x0, axis=-1)
+        amb = ok & (d0 + d > cutoff - eps) & (d0 - d <= cutoff + eps)
+        ok &= d0 - d <= cutoff + eps
+        if amb.any():
+            ok[amb] = tree.query(x[amb], k=k, workers=-1)[0][:, -1] <= cutoff
+    out[fin] = ok
+    return out
+
+
 def selection_terms_score(flow, m, cov, size, flux, sigma_x=None, batch=4096,
                           windows=None, density=None):
     """(P_s, Q_s, R_s, Q_s_err) by the SCORE-FUNCTION estimator -- eq. (40)'s
@@ -3491,6 +3780,13 @@ def sane_targets(qr, factor=1000.0):
     return finite, sane
 
 
+# "binomial": eq. (45)-(46), N_ns log(1 - P_s) with N_ns the excluded targets.  "conditional": the selection-conditional
+# likelihood, -N_win log P_s (see ghat).  Set by --selection-likelihood (2026-10-24).  DEFAULT conditional since
+# 2026-11-05 (user + dissertation ch. 3: independent of the flow's normalisation and of anything far below the window,
+# needs no count of rejected stamps, which a real catalog does not have); --sel-tiers still needs binomial explicitly.
+SEL_LIKELIHOOD = "conditional"
+
+
 def ghat(q, r, sel=None, ns=None, opg=None):
     """The BFD ensemble shear estimate over the selected targets.
 
@@ -3540,18 +3836,28 @@ def ghat(q, r, sel=None, ns=None, opg=None):
     Kept because it is opt-in, inert by default, and the only way to reproduce
     those numbers.
     """
-    if sel is not None and np.asarray(sel).dtype != bool:   # tapered window weights
-        q, r = q * sel[:, None], r * sel[:, None, None]
-        opg = None if opg is None else opg * sel[:, None, None]
-    elif sel is not None:
-        q, r = q[sel], r[sel]
-        opg = None if opg is None else opg[sel]
-    obs = -r.sum(0) if opg is None else opg.sum(0)
+    n_win = None if sel is None else float(np.sum(sel))      # selected count (taper-weighted), for SEL_LIKELIHOOD
+    if sel is not None and np.asarray(sel).dtype != bool:   # tapered window weights (and bootstrap multiplicities)
+        sel = np.asarray(sel, np.float64)   # weighted sums directly, no (n, 2, 2) temporaries (2026-10-27)
+        Qs, obs = sel @ q, (-np.tensordot(sel, r, 1) if opg is None else np.tensordot(sel, opg, 1))
+    else:
+        if sel is not None:
+            q, r = q[sel], r[sel]
+            opg = None if opg is None else opg[sel]
+        Qs, obs = q.sum(0), (-r.sum(0) if opg is None else opg.sum(0))
     if ns is None:
-        return np.linalg.solve(obs, q.sum(0))
+        return np.linalg.solve(obs, Qs)
     # A LIST of `ns` tuples is one per tier of observing conditions (--sel-tiers):
     # each tier's excluded count carries that tier's own terms.
-    Q, R = q.sum(0), obs
+    Q, R = Qs, obs
+    if SEL_LIKELIHOOD == "conditional":
+        # Selection-conditional likelihood SUM_sel log[P(D_i|g) / P_s(g)] (the total count a Poisson nuisance, profiled
+        # out): -N_win log P_s(g) replaces N_ns log(1 - P_s(g)).  The density's normalisation -- and with it anything far
+        # below the window (detection, recentring failures, an unknown faint template distribution) -- cancels between
+        # P(D_i|g) and P_s(g); N_ns is not used.  One window only (no --sel-tiers).
+        assert not isinstance(ns, list), "--selection-likelihood conditional does not support --sel-tiers"
+        _, ps, qs, rs = ns
+        return np.linalg.solve(R + n_win * (rs / ps - np.outer(qs, qs) / ps ** 2), Q - n_win * qs / ps)
     for n_ns, ps, qs, rs in (ns if isinstance(ns, list) else [ns]):
         Q = Q - n_ns * qs / (1 - ps)
         R = R + n_ns * (np.outer(qs, qs) / (1 - ps) ** 2 + rs / (1 - ps))
@@ -3564,6 +3870,11 @@ def _split_per_arm(x):
     is shared by both arms.  Unambiguous because a genuine per-arm `ns` value
     is itself a 4-tuple, never length 2."""
     return x if isinstance(x, tuple) and len(x) == 2 else (x, x)
+
+
+# 2026-10-27: BFD_G_AXIS=2 for catalogs sheared along g2 (the plus/minus arms are +/-g in g2): `bias` then returns m2
+# under the name m1 (c1, c2 unchanged).  Everything upstream -- Q, R, the full R_s tensor -- is already two-component.
+G_AXIS = int(os.environ.get("BFD_G_AXIS", "1")) - 1
 
 
 def bias(qp, rp, qm, rm, g=0.02, sel=None, ns=None, opg=None):
@@ -3580,10 +3891,10 @@ def bias(qp, rp, qm, rm, g=0.02, sel=None, ns=None, opg=None):
     opg_p, opg_m = _split_per_arm(opg)
     gp = ghat(qp, rp, sel_p, ns_p, opg_p)
     gm = ghat(qm, rm, sel_m, ns_m, opg_m)
-    return (gp[0] - gm[0]) / (2 * g) - 1, *(0.5 * (gp + gm))
+    return (gp[G_AXIS] - gm[G_AXIS]) / (2 * g) - 1, *(0.5 * (gp + gm))
 
 
-def save_pqr(path, qr, truth, obs, w=None, rows=None):
+def save_pqr(path, qr, truth, obs, w=None, rows=None, dropped=None):
     """Write per-target Q and R so two runs can be differenced later.
 
     The point is the PAIRING.  Two runs over the same galaxies, the same noise
@@ -3617,6 +3928,8 @@ def save_pqr(path, qr, truth, obs, w=None, rows=None):
         cols["prefilter_w"] = np.asarray(w)
     if rows is not None:        # (--target-offset, --n-targets or -1): a re-solve must use the same slice
         cols["target_rows"] = np.asarray(rows)
+    if dropped is not None:     # `sane_targets` drops: integrated but not saved, so --load-pqr's coverage check accepts them
+        cols["guard_dropped"] = np.asarray(dropped)
     np.savez_compressed(path, flux=truth[:, 0], moments=truth,
                         obs_plus=np.asarray(obs["plus"]),
                         obs_minus=np.asarray(obs["minus"]), **cols)
@@ -3685,21 +3998,26 @@ def bootstrap(qp, rp, qm, rm, g=0.02, n=200, seed=0, sel=None, ns=None,
     rng = np.random.default_rng(seed)
     sel_p, sel_m = _split_per_arm(sel)
     ns_p, ns_m = _split_per_arm(ns)
+    # A replicate is the same `rng.choice` resample as always, but carried as each target's multiplicity c_i
+    # (bincount) instead of a gathered copy: every sum `ghat` takes is then the c-weighted sum over all targets
+    # (a float `sel` is already a per-target weight there), the same numbers up to summation order.  Gathering
+    # ~600k-row Q, R per replicate was ~20 s per 200-replicate bootstrap (2026-10-27).
+    n_all = len(qp)
 
     if sel_p is None and sel_m is None and ns_p is None and ns_m is None:
-        idx0 = np.arange(len(qp))
-        out = [bias(qp[i], rp[i], qm[i], rm[i], g)
-               for i in (rng.choice(idx0, len(idx0)) for _ in range(n))]
+        idx0 = np.arange(n_all)
+        out = [bias(qp, rp, qm, rm, g, sel=np.bincount(rng.choice(idx0, n_all), minlength=n_all).astype(np.float64))
+               for _ in range(n)]
         return np.std(np.array(out), axis=0)
 
     w = None if weights is None else np.asarray(weights, dtype=np.float64)
 
-    def arm_resample(sel_a, ns_a, idx):
+    def arm_resample(sel_a, ns_a, c):
         if sel_a is None:
-            return sel_a, ns_a
-        sel_i = np.asarray(sel_a)[idx]
+            return c, ns_a
+        sel_f = np.asarray(sel_a, np.float64)
         if ns_a is None:
-            return sel_i, None
+            return c * sel_f, None
         # `N_ns` is a COUNT OF THE POPULATION, not of the integrated set.  With
         # `--prefilter-pad` the integrated set holds every target inside the
         # padded window but only a `--prefilter-sample` share of those outside
@@ -3708,17 +4026,15 @@ def bootstrap(qp, rp, qm, rm, g=0.02, n=200, seed=0, sel=None, ns=None,
         # 1 inside the pad and 1/sample outside, so the weighted sum is an
         # unbiased N_ns per replicate AND inflates the bar by the subsampling's
         # own variance, which is the honest thing to do.
-        n_ns = ((1 - sel_i).sum() if w is None else (w[idx] * (1 - sel_i)).sum())
-        return sel_i, (float(n_ns),) + tuple(ns_a[1:])
+        n_ns = (c * (1 - sel_f)).sum() if w is None else (c * w * (1 - sel_f)).sum()
+        return c * sel_f, (float(n_ns),) + tuple(ns_a[1:])
 
-    n_all = len(qp)
     out = []
     for _ in range(n):
-        idx = rng.choice(n_all, n_all)
-        sel_pi, ns_pi = arm_resample(sel_p, ns_p, idx)
-        sel_mi, ns_mi = arm_resample(sel_m, ns_m, idx)
-        out.append(bias(qp[idx], rp[idx], qm[idx], rm[idx], g,
-                        sel=(sel_pi, sel_mi), ns=(ns_pi, ns_mi)))
+        c = np.bincount(rng.choice(n_all, n_all), minlength=n_all).astype(np.float64)
+        sel_pi, ns_pi = arm_resample(sel_p, ns_p, c)
+        sel_mi, ns_mi = arm_resample(sel_m, ns_m, c)
+        out.append(bias(qp, rp, qm, rm, g, sel=(sel_pi, sel_mi), ns=(ns_pi, ns_mi)))
     return np.std(np.array(out), axis=0)
 
 
@@ -3797,14 +4113,14 @@ def main():
                         "spanning 0.1 to 7900. See log_conv_is_blend, "
                         "dev/lambda_scan.py, dev/hmc_ref.py.")
     p.add_argument("--boot", type=int, default=200)
-    p.add_argument("--samples", type=int, default=0,
+    p.add_argument("--samples", type=int, default=8192,
                    help="Monte Carlo draws per target from its noise kernel. "
                         "0 leaves the targets noiseless and P a point "
                         "evaluation; >0 adds a noise realization and integrates "
                         "the prior under C_M.")
-    p.add_argument("--alpha", type=float, default=1.0,
+    p.add_argument("--alpha", type=float, default=0.5,
                    help="the kernel's share of the defensive mixture proposal "
-                        "(mixture_draws); 1.0, the default, is pure kernel "
+                        "(mixture_draws); 1.0 is pure kernel "
                         "sampling. WHETHER IT HELPS DEPENDS ON DEPTH: at "
                         "noise_sigma 1 it measured worse (median ESS 129 -> 77), "
                         "but at 2.73 it is the opposite and the tail is what "
@@ -3812,7 +4128,7 @@ def main():
                         "alpha < 1 draws part of the proposal FROM THE FLOW, so "
                         "two runs with different flows lose their common random "
                         "numbers and --compare weakens.")
-    p.add_argument("--chunk", type=int, default=None,
+    p.add_argument("--chunk", type=int, default=4096,
                    help="draws evaluated at once; streams the integral in "
                         "chunks of this size and keeps only per-target running "
                         "sums, so `--samples` is not limited by memory. Defaults "
@@ -3828,12 +4144,15 @@ def main():
                         "one row per target, so it runs the heteroscedastic "
                         "(varobs) code path -- per-target kernels, no pool, "
                         "selection conditions drawn per prior draw.")
-    p.add_argument("--deconvolve-sigmax", action="store_true",
+    p.add_argument("--deconvolve-sigmax", action=argparse.BooleanOptionalAction, default=True,
                    help="subtract the training catalog's mean template Sigma_X "
                         "(template_sigma_x) from every target's and selection "
                         "draw's Sigma_X: noisy templates were recentred, so their "
                         "own centroid jitter is already in the prior")
-    p.add_argument("--deconvolve-templates", action="store_true",
+    p.add_argument("--spin2-cloud", type=float, nargs=3, default=None, metavar=("A", "B", "C"),
+                   help="DIAGNOSTIC: widen each target's M1/M2 kernel by 1 + exp(A) Mf^B (Mr/Mf)^C, the eq.-36 "
+                        "copy-cloud variance the centroid map omits (dev/cloud_deficit.py)")
+    p.add_argument("--deconvolve-templates", action=argparse.BooleanOptionalAction, default=True,
                    help="subtract the training catalog's mean template C_M "
                         "(template_cov) from every target kernel AND from the "
                         "selection-term draws' C_M: a flow trained on noisy "
@@ -3855,21 +4174,21 @@ def main():
     p.add_argument("--batch-budget", type=int, default=None,
                    help="targets x draws held on the device at once; lower it "
                         "if the Hessian runs out of memory")
-    p.add_argument("--prefilter-pad", type=float, default=None,
+    p.add_argument("--prefilter-pad", type=float, default=0.3,
                    help="integrate only targets inside the window widened by "
                         "this fraction (union over arms), skipping the rest. "
                         "Out-of-window targets enter eq. (45)-(46) only as a "
                         "COUNT, which is taken from the full catalog, so the "
                         "windowed answer is unchanged -- 0.2 keeps ~42%% of a "
                         "gauss2_v3 catalog and covers a +/-10%% boundary scan")
-    p.add_argument("--prefilter-sample", type=float, default=0.15,
+    p.add_argument("--prefilter-sample", type=float, default=0.0,
                    help="with --prefilter-pad, also integrate this fraction of "
                         "the targets outside the padded window, so the "
                         "out-of-window population stays diagnosable (that is "
                         "where gauss2_v3d's zero-weight failure lives). 0 to "
                         "cut hard")
-    p.add_argument("--no-zero-arm", action="store_true",
-                   help="skip the unsheared arm's integration -- a THIRD of "
+    p.add_argument("--zero-arm", action=argparse.BooleanOptionalAction, default=False,
+                   help="integrate the unsheared arm (default: skip it, --no-zero-arm) -- a THIRD of "
                         "the target work.  It feeds only `ghat` at g = 0; m1 "
                         "and c come from the +/- pair. Costs the independent "
                         "c = 0 test (GUIDING_PRINCIPLES 4) and perturbs "
@@ -3915,10 +4234,17 @@ def main():
     p.add_argument("--window-flux", type=float, nargs=2, default=None,
                    metavar=("LO", "HI"),
                    help="target selection window in Mf; see --window-size.")
-    p.add_argument("--window-taper", type=float, nargs=2, default=None,
+    p.add_argument("--window-taper-m0", type=float, default=None,
+                   help="flux-scaled size taper tau(Mf) = tau_size sqrt(max(1 - (M0/Mf)^2, 0)) "
+                        "and a HARD low-flux edge (tau_flux then acts on the upper edge only); "
+                        "with tau_size = sigma(Mr/Mf) at M0 the total smoothing is max(sigma, sigma(M0))")
+    p.add_argument("--window-taper", type=float, nargs=2, default=[0.05, 150.0],
                    metavar=("TAU_SIZE", "TAU_FLUX"),
                    help="soft window: Gaussian-CDF edges of width TAU_SIZE in Mr/Mf and "
                         "TAU_FLUX in Mf, on targets AND selection terms (default: hard)")
+    p.add_argument("--window-inv", type=float, nargs=3, default=None, metavar=("R0", "P", "D0"),
+                   help="diagnostic: the --window-size cut and its taper act on S = R0 + (Mr/Mf - R0)(D0/Mf)^P "
+                        "(a shear-non-migrating size variable; see WINDOW_INV)")
     p.add_argument("--window-jacobian", choices=["full", "quad", "none"],
                    default="full",
                    help="the paper's noisy |J(M)| (eqs. pMsG2, psG1; default): "
@@ -3928,7 +4254,12 @@ def main():
                         "reproducing every number before 2026-09-28; 'quad' "
                         "(diagnostic) keeps only the selection side's part "
                         "quadratic in the noise and no target side.")
-    p.add_argument("--window-fd", type=float, default=0.02,
+    p.add_argument("--selection-likelihood", choices=("binomial", "conditional"), default=None,
+                   help="selection term of the windowed solve: conditional (default since 2026-11-05) = -N_win log P_s, "
+                        "the likelihood conditional on selection, independent of the density's normalisation and of "
+                        "everything far below the window; binomial = eq. (45)-(46), N_ns log(1 - P_s) over the "
+                        "excluded targets (needed with --sel-tiers, which conditional does not support yet)")
+    p.add_argument("--window-fd", type=float, default=0.005,
                    metavar="H",
                    help="estimate P_s's shear derivatives by central "
                         "differences at step H instead of by autodiff. "
@@ -3961,7 +4292,10 @@ def main():
     # [[rs-flow-vs-templates-is-draw-count]].  Keep `templates` reachable for
     # dev/rs_agree.py, which cross-checks the two; do not correct a bias with
     # it.
-    p.add_argument("--template-cut", type=float, nargs=2, default=None, metavar=("MF", "MRMF"),
+    p.add_argument("--e-cut", type=float, default=None, metavar="E",
+                   help="with --template-cut: target draws with |e| >= E also get zero weight (the templates' |e| "
+                        "support plus a margin; the flow is unconstrained past it)")
+    p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="the flow's training cut (bulk/shear/centroid --template-cut): target "
                         "draws below it get zero weight (pqr_streamed support_cut)")
     p.add_argument("--no-window-density-filter", action="store_true",
@@ -3984,6 +4318,9 @@ def main():
                         "no factor, and is on by default. Kept only so "
                         "existing scripts that pass this do not fail to "
                         "parse.")
+    p.add_argument("--sel-cache", default=None, metavar="DIR",
+                   help="memoise P_s, Q_s, R_s in DIR, keyed by a hash of every input they depend on (flow file, base "
+                        "draws, conditions, window, fd, cut, ...): a flow's solves of other realisations reuse them")
     p.add_argument("--sel-tiers", type=int, default=0,
                    help="ALSO report the selection-corrected m with P_s, Q_s, R_s "
                         "per tier of observing conditions -- K equal-count bins "
@@ -4024,10 +4361,28 @@ def main():
                         "with different --flow still share draws and --compare "
                         "keeps its pairing. Only matters when --alpha < 1.")
     a = p.parse_args()
-    global WINDOW_JAC, TARGET_JAC, WINDOW_TAPER
+    # 2026-11-06: the settled recipe is the default (FINAL_VALIDATION_RESULTS.md 5.21); "--template-cut 0 0" turns the cut off.
+    a.template_cut = a.template_cut if a.template_cut and any(a.template_cut) else None
+    a.window_taper = a.window_taper if a.window_taper and any(a.window_taper) else None   # "0 0": hard window
+    if G_AXIS == 1:
+        print("BFD_G_AXIS=2: arms are sheared along g2; every m1 printed below is m2")
+    global WINDOW_JAC, TARGET_JAC, WINDOW_TAPER, WINDOW_TAPER_M0, SEL_LIKELIHOOD, E_CUT, WINDOW_INV
     WINDOW_JAC = a.window_jacobian
+    WINDOW_INV = None if a.window_inv is None else tuple(a.window_inv)
+    if WINDOW_INV is not None:
+        print(f"window size variable: S = {WINDOW_INV[0]} + (Mr/Mf - {WINDOW_INV[0]}) ({WINDOW_INV[2]}/Mf)^{WINDOW_INV[1]}")
     WINDOW_TAPER = None if a.window_taper is None else tuple(a.window_taper)
+    if a.selection_likelihood is None and a.sel_tiers:
+        raise SystemExit("--sel-tiers needs --selection-likelihood binomial (the conditional default has no tier support yet)")
+    SEL_LIKELIHOOD = a.selection_likelihood or "conditional"
+    print(f"selection likelihood: {SEL_LIKELIHOOD}")
+    if a.window_taper_m0 is not None and WINDOW_TAPER is None:
+        raise SystemExit("--window-taper-m0 needs --window-taper (its tau_size is the bright-end width)")
+    WINDOW_TAPER_M0 = a.window_taper_m0
     TARGET_JAC = a.window_jacobian == "full"
+    if a.e_cut is not None and a.template_cut is None:
+        raise SystemExit("--e-cut rides on --template-cut's draw mask; give both")
+    E_CUT = a.e_cut
     draw_seed = a.noise_seed + 1000 if a.draw_seed is None else a.draw_seed
 
     if a.compare:
@@ -4115,6 +4470,8 @@ def main():
 
     off = a.target_offset
     n = slice(off, None) if a.n_targets is None else slice(off, off + a.n_targets)
+    for v in cat.values():
+        check_point_source(shear.catalog_point_source(path(v)), path(v))
     rows = {k: fitsio.read(path(v))[n] for k, v in cat.items()}
     m = {k: np.asarray(v["moments"], dtype=np.float64) for k, v in rows.items()}
     truth = m["zero"]           # unsheared -- for binning only
@@ -4185,10 +4542,7 @@ def main():
 
     prefilter = None
     prefilter_w = None
-    if a.prefilter_pad is not None:
-        if n_out_full is None:
-            raise SystemExit("--prefilter-pad needs a window to filter on; "
-                             "pass --window-size and/or --window-flux.")
+    if a.prefilter_pad is not None and n_out_full is not None:   # 11-06: default on; a no-window solve skips it
         if not 0.0 <= a.prefilter_sample <= 1.0:
             raise SystemExit("--prefilter-sample must be in [0, 1]")
         # Integrate the window widened by `pad`, unioned over the arms, plus a
@@ -4292,6 +4646,24 @@ def main():
             np.linalg.cholesky(cov)     # raises if any kernel is no longer positive definite
             print(f"  --deconvolve-templates: kernel C_M - <C_tmpl> from {train_data}; "
                   f"C_tmpl/C_M (Mf) median {np.median(c_tmpl[0, 0] / (cov + c_tmpl)[..., 0, 0]):.4f}")
+        if a.spin2_cloud:
+            # DIAGNOSTIC (2026-10-30, dev/cloud_deficit.py): the deterministic centroid map misses the eq.-36 copy
+            # CLOUD -- 4.4% of the population variance in e.  Spin-2 clouds are symmetric (spin-0 are one-sided, so no
+            # Gaussian there), so widen only the M1/M2 kernel block by the cloud's variance relative to C_M, modelled
+            # per target as exp(A) Mf^B (Mr/Mf)^C from its own measured moments (fit on bdg2w copies at the base
+            # Sigma_X: residual sd 0.16 in log).  The window cuts spin-0 only, so the selection terms do not move.
+            # Not a fix: a test of whether the missing cloud moves corrected m.
+            A_, B_, C_ = a.spin2_cloud
+            mz = m["zero"] if "zero" in m else next(iter(m.values()))
+            rat = np.minimum(np.exp(A_ + B_ * np.log(np.maximum(mz[:, 0], 1.0))
+                                    + C_ * np.log(np.clip(mz[:, 1] / np.maximum(mz[:, 0], 1.0), 0.5, 10.0))), 0.1)
+            if cov.ndim == 2:
+                cov = np.repeat(cov[None], len(mz), 0)
+            cov = cov.copy()
+            cov[:, 2:4, 2:4] *= (1.0 + rat)[:, None, None]
+            np.linalg.cholesky(cov)
+            print(f"  --spin2-cloud: M1/M2 kernel x (1 + r), r median {np.median(rat):.5f}, mean {rat.mean():.5f}, "
+                  f"max {rat.max():.4f}")
         dsig = None
         if a.template_noise_g:
             if not a.deconvolve_templates:
@@ -4359,7 +4731,7 @@ def main():
         print("  centroid layer applied outside the g-autodiff "
               "(its log-det is g-independent, so Q and R are unchanged)")
 
-    if a.samples:
+    if a.samples and not a.load_pqr:   # a re-solve integrates no targets; its shards' logs carry this (55 s, 2026-10-27)
         # ESS on one chunk's worth of draws, over a slice of targets -- a
         # diagnostic, so it does not need the full sample count.  Report it
         # scaled to the full S, since ESS grows linearly with draws.  Stratified
@@ -4427,7 +4799,7 @@ def main():
     # at g = 0.02, which is not negligible against tau.  Measured on the 20k
     # matched run they agree to ~1e-04: pair c = (-2.20e-03, -7.64e-05) against
     # unsheared ghat = (-2.30e-03, -1.65e-04).
-    arms = [k for k in m_raw if not (a.no_zero_arm and k == "zero")]
+    arms = [k for k in m_raw if not (k == "zero" and not a.zero_arm)]
     if a.load_pqr:
         # Re-solve a saved run at a new window: only the selection terms are
         # recomputed.  The saved rows must cover the new window (padded), i.e. the
@@ -4435,6 +4807,28 @@ def main():
         # from the full catalog above.
         z = np.load(a.load_pqr)
         qr = {k: (z[f"{k}_q"], z[f"{k}_r"]) for k in ("plus", "minus")}
+        # The solve uses only the saved rows; this run's pre-filtered rows must be
+        # among them (a narrower window pre-filters a subset), else the PQR is from
+        # another catalog or slice.  --sel-tiers re-checks its own C_M/Sigma_X pairing.
+        # Rows the saving run's `sane_targets` guard dropped are integrated but not saved
+        # (`guard_dropped`); they count as covered, and stay dropped.
+        rowv = lambda x: np.ascontiguousarray(x).view(np.dtype((np.void, x.dtype.itemsize * x.shape[1]))).ravel()
+        covered = z["moments"] if "guard_dropped" not in z.files else \
+            np.concatenate([z["moments"], z["guard_dropped"].astype(z["moments"].dtype).reshape(-1, truth.shape[1])])
+        # Only rows the tapered window can reach (window + 4 tau, either arm) must be saved; padded rows
+        # beyond that carry zero weight (a re-solve at a shifted window can outrun the saved pad there).
+        need = np.ones(len(truth), bool)
+        if WINDOW_TAPER is not None and prefilter is not None:
+            t4 = 4 * WINDOW_TAPER[0], 4 * WINDOW_TAPER[1]
+            _wt, WINDOW_TAPER = WINDOW_TAPER, None
+            need = np.zeros(len(truth), bool)
+            for k in ("plus", "minus"):
+                need |= window_mask(m_raw[k], (_size[0] - t4[0], _size[1] + t4[0]), (_flux[0] - t4[1], _flux[1] + t4[1]))
+            WINDOW_TAPER = _wt
+        if z["moments"].shape[1:] != truth.shape[1:] or z["moments"].dtype != truth.dtype \
+                or not np.isin(rowv(truth[need]), rowv(covered)).all():
+            raise SystemExit(f"{a.load_pqr}: saved targets do not cover this run's "
+                             f"pre-filtered catalog rows ({len(z['moments'])} saved, {len(truth)} here)")
         truth = z["moments"]
         m_raw = {"plus": z["obs_plus"], "minus": z["obs_minus"]}
         prefilter_w = z["prefilter_w"] if "prefilter_w" in z.files else None
@@ -4481,6 +4875,7 @@ def main():
             qsel = (truth[:, 0] >= edges_diag[i]) & (truth[:, 0] <= edges_diag[i + 1])
             print(f"  {f'q{i + 1}':>10s}{int((qsel & ~finite).sum()):>10d}"
                   f"{int((qsel & finite & ~sane).sum()):>10d}{int(qsel.sum()):>10d}")
+    guard_dropped = truth[~sane]
     if not sane.all():
         qr = {k: (q[sane], r[sane]) for k, (q, r) in qr.items()}
         truth = truth[sane]
@@ -4498,7 +4893,7 @@ def main():
 
     if a.save_pqr:
         save_pqr(a.save_pqr, qr, truth, obs, w=prefilter_w,
-                 rows=(off, -1 if a.n_targets is None else a.n_targets))
+                 rows=(off, -1 if a.n_targets is None else a.n_targets), dropped=guard_dropped)
 
     if a.window_size is not None or a.window_flux is not None:
         size = tuple(a.window_size) if a.window_size is not None else (-np.inf, np.inf)
@@ -4606,8 +5001,12 @@ def main():
                        else jnp.asarray(sigma_x[0], dtype=dt))
                 draw = lambda g, zz: jax.vmap(
                     lambda z1: flow.bijection.transform(z1, condition(g, sx1)))(zz)
+                pre_f, post_f = split_g(flow)
+                sel_split = (lambda zz: jax.vmap(lambda z1: pre_f(z1, condition(jnp.zeros(2), sx1)))(zz),
+                             lambda g, uu: jax.vmap(lambda u1: post_f(u1, condition(g, sx1)))(uu))
                 z = flow.base_dist.sample(jr.key(a.seed + 31),
                                           (a.window_draws,)).astype(dt)
+                z, sel_w = sel_is(z)
             else:
                 # Heteroscedastic: P_s/Q_s/R_s integrate over the FULL prior,
                 # including its observing conditions, so each of the
@@ -4641,6 +5040,8 @@ def main():
                     0, len(full), a.window_draws)
                 cov_win = cov_full[cidx]
                 sx_win = jnp.asarray(sx_full[cidx], dtype=dt)
+                if sigma_x is None:   # --no-centroid: a shear-only flow's condition is g alone,
+                    sx_win = sx_win[:, :0]   # so pack zero columns (condition(g, empty) == g)
 
                 def draw(g, zz):
                     z1, sxz = zz[..., :5], zz[..., 5:]
@@ -4648,8 +5049,14 @@ def main():
                         lambda zi, sxi: flow.bijection.transform(
                             zi, condition(g, sxi)))(z1, sxz)
 
+                pre_f, post_f = split_g(flow)
+                sel_split = (lambda zz: jnp.concatenate([jax.vmap(lambda zi, sxi: pre_f(zi, condition(jnp.zeros(2), sxi)))(
+                                 zz[..., :5], zz[..., 5:]), zz[..., 5:]], -1),
+                             lambda g, uu: jax.vmap(lambda ui, sxi: post_f(ui, condition(g, sxi)))(uu[..., :5], uu[..., 5:]))
+
                 z0 = flow.base_dist.sample(jr.key(a.seed + 31),
                                           (a.window_draws,)).astype(dt)
+                z0, sel_w = sel_is(z0)
                 # Pack Sigma_X onto `z` itself: `selection_terms` slices and
                 # masks `z` per chunk/draw, and this way that carries each
                 # draw's own condition along for free instead of needing a
@@ -4686,10 +5093,31 @@ def main():
             # with its own randomly-assigned condition, so this uses `cov_win`
             # in the heteroscedastic branch above -- see its own comment.
             sel_cov = cov if cov.ndim == 2 else cov_win
-            ps, qs, rs, qs_err = selection_terms(
+            sel_run = lambda: selection_terms(
                 draw, z, sel_cov, size, flux, fd=a.window_fd,
                 kind=("template" if a.window_terms == "templates" else "draw"),
-                density=None if a.window_terms == "templates" else density)
+                density=None if a.window_terms == "templates" else density,
+                weights=sel_w if a.window_terms == "flow" else None,
+                support_cut=None if a.template_cut is None else tuple(a.template_cut),
+                split=sel_split if a.window_terms == "flow" and os.environ.get("BFD_SEL_SPLIT", "1") == "1" else None)
+            if a.sel_cache:
+                # Everything the terms depend on: the flow file, its base draws and their conditions (`z` carries
+                # Sigma_X per draw when heteroscedastic, `sx1` otherwise), the per-draw C_M, the window and its
+                # taper/Jacobian, the fd step, the template cut, the support-density catalog, BFD_* chart settings.
+                flow_bytes = open(a.flow, "rb").read() + (open(a.flow + ".json", "rb").read()
+                                                         if os.path.exists(a.flow + ".json") else b"")
+                parts = [SEL_CACHE_VERSION, flow_bytes, a.window_terms, z, sel_cov,
+                         None if a.window_terms == "templates" or sx1 is None else np.asarray(sx1),
+                         tuple(size), tuple(flux), a.window_fd, WINDOW_JAC, WINDOW_TAPER, WINDOW_TAPER_M0,
+                         *(() if WINDOW_INV is None else (("window_inv", WINDOW_INV),)),   # old keys unchanged
+                         None if a.template_cut is None else tuple(a.template_cut),
+                         sel_w if a.window_terms == "flow" else None,
+                         None if density is None else np.asarray(m_train_full),
+                         sorted((k, v) for k, v in os.environ.items()
+                                if k.startswith("BFD_") and k not in ("BFD_SEL_SPLIT", "BFD_TIMING", "BFD_G_AXIS"))]   # not inputs of R_s
+                ps, qs, rs, qs_err = cached_selection_terms(a.sel_cache, parts, sel_run)
+            else:
+                ps, qs, rs, qs_err = sel_run()
         print(f"  selection terms from the {a.window_terms}"
               + (f", central differences at h = {a.window_fd}" if a.window_fd
                  else ""))
@@ -4745,7 +5173,7 @@ def main():
                 sel_t = t_draw == t
                 ps_t, qs_t, rs_t, _ = selection_terms(
                     draw, z[sel_t], cov_win[sel_t], size, flux, fd=a.window_fd,
-                    kind="draw", density=density)
+                    kind="draw", density=density, split=sel_split)
                 tiers.append((ps_t, qs_t, rs_t))
                 print(f"  {t:>4d} {int(sel_t.sum()):>9d} {ps_t:>8.4f} {tier_pobs['plus'][t]:>8.4f} "
                       f"{tier_pobs['minus'][t]:>8.4f} {rs_t[0, 0]:>+9.5f} {rs_t[1, 1]:>+9.5f} "

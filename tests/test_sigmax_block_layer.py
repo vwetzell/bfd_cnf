@@ -362,3 +362,150 @@ if __name__ == "__main__":
     print("OK: coupling identity/roundtrip, block identity/Mc-shift/roundtrip/"
           "logdet/FD-logdet/gradient/large-weight-outlier stress test all pass, "
           "cond3 closed-form logdet/single-pass-inverse/grad all pass")
+
+
+
+def test_size_offset_identity_logdet_and_inverse():
+    """`size_offset` (2026-11-09): a zero-init shift leaves the layer unchanged; a non-zero one moves only the size slot
+    (it reads x0 and C_X only), keeps the closed-form log-det equal to jacfwd's, and round-trips -- on the same de-zeroed
+    layer and condition as `test_block_roundtrip_and_logdet`."""
+    from models.bijections import CoeffNet, _zero_last_layer
+    lay = _block_layer(jr.PRNGKey(0), zero_init=False)
+    cond = _cx_cond(0.0, 0.0, jnp.exp(2 * 12.6), 0.0, jnp.exp(2 * 12.6))
+    x = jnp.array([0.4, -0.7, 0.2, -0.1, 0.55])
+    y_ref, lad_ref = lay.transform_and_log_det(x, cond)
+    net = _zero_last_layer(CoeffNet(jr.PRNGKey(3), 3, 1, 16, 2, jax.nn.silu))
+    with_net = lambda l, n: eqx.tree_at(lambda l_: l_.net_size_add, l, n, is_leaf=lambda v: v is None)
+    lay0 = with_net(lay, net)
+    assert jnp.allclose(lay0.transform_and_log_det(x, cond)[0], y_ref, atol=1e-12), "zero-init shift must be the identity"
+    T_n = lay._unpack(lay._raw_cx(cond))[-1]
+    last = net.layers[-1]
+    net = eqx.tree_at(lambda n: (n.layers[-1].weight, n.layers[-1].bias), net,
+                      (0.1 / T_n * jr.normal(jr.PRNGKey(4), last.weight.shape), jnp.full(last.bias.shape, 0.1 / T_n)))
+    lay1 = with_net(lay, net)
+    y, lad = lay1.transform_and_log_det(x, cond)
+    d = y - y_ref
+    assert abs(float(d[1])) > 1e-3 and jnp.allclose(jnp.delete(d, 1), 0.0, atol=1e-12), f"shift moved {d}"
+    assert abs(lad - lad_ref) < 1e-9, "the size shift must not change the log-det"
+    _, lad_jac = jnp.linalg.slogdet(jax.jacfwd(lay1._raw_transform, argnums=0)(x, cond))
+    assert abs(lad - lad_jac) < 1e-8
+    xr, lad_i = lay1.inverse_and_log_det(y, cond)
+    assert jnp.allclose(xr, x, atol=1e-9) and abs(lad + lad_i) < 1e-9, f"roundtrip off: {xr} vs {x}"
+
+
+def test_mc_size_identity_logdet_and_inverse():
+    """`mc_size` (2026-11-09): zero-init is the identity; a non-zero size-dependent concentration shift moves only slot 2,
+    leaves the log-det unchanged and round-trips (x1 is recovered before x2)."""
+    from models.bijections import CoeffNet, _zero_last_layer
+    lay = _block_layer(jr.PRNGKey(0), zero_init=False)
+    cond = _cx_cond(0.0, 0.0, jnp.exp(2 * 12.6), 0.0, jnp.exp(2 * 12.6))
+    x = jnp.array([0.4, -0.7, 0.2, -0.1, 0.55])
+    y_ref, lad_ref = lay.transform_and_log_det(x, cond)
+    net = _zero_last_layer(CoeffNet(jr.PRNGKey(5), 4, 1, 16, 2, jax.nn.silu))
+    with_net = lambda l, n: eqx.tree_at(lambda l_: l_.net_mc_add, l, n, is_leaf=lambda v: v is None)
+    assert jnp.allclose(with_net(lay, net).transform_and_log_det(x, cond)[0], y_ref, atol=1e-12)
+    T_n = lay._unpack(lay._raw_cx(cond))[-1]
+    last = net.layers[-1]
+    net = eqx.tree_at(lambda n: (n.layers[-1].weight, n.layers[-1].bias), net,
+                      (0.1 / T_n * jr.normal(jr.PRNGKey(6), last.weight.shape), jnp.full(last.bias.shape, 0.1 / T_n)))
+    lay1 = with_net(lay, net)
+    y, lad = lay1.transform_and_log_det(x, cond)
+    d = y - y_ref
+    assert abs(float(d[2])) > 1e-3 and jnp.allclose(jnp.delete(d, 2), 0.0, atol=1e-12), f"shift moved {d}"
+    assert abs(lad - lad_ref) < 1e-9
+    xr, lad_i = lay1.inverse_and_log_det(y, cond)
+    assert jnp.allclose(xr, x, atol=1e-9) and abs(lad + lad_i) < 1e-9, f"roundtrip off: {xr} vs {x}"
+
+
+def _with_tri(lay, key, scale, n_in=6):
+    """`lay` with spin0_tri nets whose last layers are de-zeroed to ~`scale` (n_in 5: the no-|e| variant)."""
+    from models.bijections import CoeffNet, _zero_last_layer
+    for i, nm in enumerate(("net_t0", "net_t1", "net_t2")):
+        net = _zero_last_layer(CoeffNet(jr.fold_in(key, i), n_in, 1, 16, 2, jax.nn.silu))
+        if scale:
+            net = eqx.tree_at(lambda n: (n.layers[-1].weight, n.layers[-1].bias), net,
+                              (scale * jr.normal(jr.fold_in(key, 10 + i), net.layers[-1].weight.shape), jnp.full((1,), scale)))
+        lay = eqx.tree_at(lambda l, nm=nm: getattr(l, nm), lay, net, is_leaf=lambda v: v is None)
+    return lay
+
+
+def test_spin0_tri_identity_roundtrip_logdet_ift():
+    """`spin0_tri` (2026-11-09): zero-init is the identity; de-zeroed, the forward round-trips through the bisection +
+    subtractions, the closed-form log-det equals jacfwd's (one-slot-update factorisation), and the inverse's Jacobian
+    (IFT custom_jvp now carrying the output size/concentration) is the inverse of the forward's."""
+    lay = _block_layer(jr.PRNGKey(0), zero_init=False)
+    cond = _cx_cond(0.0, 0.0, jnp.exp(2 * 12.6), 0.0, jnp.exp(2 * 12.6))
+    x = jnp.array([0.4, -0.7, 0.2, -0.1, 0.55])
+    y_ref, _ = lay.transform_and_log_det(x, cond)
+    assert jnp.allclose(_with_tri(lay, jr.PRNGKey(1), 0.0).transform_and_log_det(x, cond)[0], y_ref, atol=1e-12)
+    T_n = lay._unpack(lay._raw_cx(cond))[-1]
+    lay1 = _with_tri(lay, jr.PRNGKey(1), 0.1 / T_n)
+    y, lad = lay1.transform_and_log_det(x, cond)
+    assert jnp.max(jnp.abs(y - y_ref)[:3]) > 1e-3, "the shifts did not move the spin-0 slots"
+    xr, lad_i = lay1.inverse_and_log_det(y, cond)
+    assert jnp.allclose(xr, x, atol=1e-8) and abs(lad + lad_i) < 1e-8, f"roundtrip off: {xr} vs {x}"
+    Jf = jax.jacfwd(lay1._raw_transform, argnums=0)(x, cond)
+    Ji = jax.jacfwd(lambda yy: lay1.inverse_and_log_det(yy, cond)[0])(y)
+    assert jnp.allclose(Ji @ Jf, jnp.eye(5), atol=1e-6), "inverse Jacobian is not the forward's inverse (IFT)"
+    # closed-form branch (fixed kernel)
+    lay3 = _block_layer3(jr.PRNGKey(5), zero_init=False)
+    c3 = _cx_cond3(jnp.exp(2 * 11.9), 0.05 * jnp.exp(2 * 11.9), 0.95 * jnp.exp(2 * 11.9))
+    lay3 = _with_tri(lay3, jr.PRNGKey(2), 0.1 / lay3._unpack(lay3._raw_cx(c3))[-1])
+    _, ljac = jnp.linalg.slogdet(jax.jacfwd(lay3._raw_transform, argnums=0)(x, c3))
+    assert abs(lay3._fwd_log_det(x, c3) - ljac) < 1e-8, "closed-form log-det != jacfwd with spin0_tri"
+
+
+def test_spin0_tri_noe_roundtrip_logdet_ift():
+    """spin0_tri == 2 (no output-|e| input): built layers have 5-input nets; de-zeroed, round trip, IFT Jacobian and the
+    closed-form log-det all hold, and the shifts no longer depend on the output ellipticity magnitude."""
+    lay2 = SigmaXBlockLayer(jr.PRNGKey(0), nn_width=16, nn_depth=2, log_scale_mean=MEAN, e_max=EMAX, spin0_tri=2)
+    assert lay2._tri_noe and lay2.net_t0.layers[0].weight.shape[1] == 5
+    base = _block_layer(jr.PRNGKey(0), zero_init=False)
+    cond = _cx_cond(0.0, 0.0, jnp.exp(2 * 12.6), 0.0, jnp.exp(2 * 12.6))
+    T_n = base._unpack(base._raw_cx(cond))[-1]
+    lay = _with_tri(base, jr.PRNGKey(1), 0.1 / T_n, n_in=5)
+    object.__setattr__(lay, "_tri_noe", True)   # the test helper builds without spin0_tri; set the static flag directly
+    x = jnp.array([0.4, -0.7, 0.2, -0.1, 0.55])
+    y, lad = lay.transform_and_log_det(x, cond)
+    xr, lad_i = lay.inverse_and_log_det(y, cond)
+    assert jnp.allclose(xr, x, atol=1e-8) and abs(lad + lad_i) < 1e-8
+    Jf = jax.jacfwd(lay._raw_transform, argnums=0)(x, cond)
+    Ji = jax.jacfwd(lambda yy: lay.inverse_and_log_det(yy, cond)[0])(y)
+    assert jnp.allclose(Ji @ Jf, jnp.eye(5), atol=1e-6)
+    L1, L2 = jnp.log1p(0.01), jnp.log1p(0.5)
+    t = lambda L: lay._tri(lay.net_t1, x[0], 0.3, 0.0, L, *lay._unpack(lay._raw_cx(cond))[:1], lay._unpack(lay._raw_cx(cond))[4], T_n)
+    assert float(t(L1)) == float(t(L2)), "no-|e| shifts must not read |e|"
+
+
+def test_vel_cancellation_roundtrip_and_response():
+    """`vel` (2026-11-09, the analytic response cancellation): with a stand-in shear stage S (a de-zeroed
+    CentroidShearAdapter: g-dependent, identity at g = 0), the layer is unchanged at g = 0, round-trips at g != 0,
+    its inverse's log-det is minus the forward's, and at fixed S-latent the generative copy mean moves with the
+    template's own velocity exactly: x(g) = F^-1(S^-1(S(z, 0), g)) has dx/dg = dz/dg."""
+    from models.bijections import CentroidShearAdapter
+    key = jr.PRNGKey(5)
+    S = CentroidShearAdapter(jr.fold_in(key, 1), nn_width=16, log_scale_mean=MEAN, e_max=EMAX)
+    S = eqx.tree_at(lambda m: (m.net.layers[-1].weight, m.net.layers[-1].bias), S,
+                    (0.1 * jr.normal(jr.fold_in(key, 2), S.net.layers[-1].weight.shape),
+                     0.1 * jr.normal(jr.fold_in(key, 3), S.net.layers[-1].bias.shape)))
+    ref = _block_layer(jr.PRNGKey(0), zero_init=False)
+    lay = SigmaXBlockLayer(jr.PRNGKey(0), nn_width=16, nn_depth=2, log_scale_mean=MEAN, e_max=EMAX, g_blind=True, vel=S)
+    names = ("net_flux", "net_size", "net_dip", "net_quad", "net_flux_e", "net_mc")
+    lay = eqx.tree_at(lambda m: tuple(getattr(m, n) for n in names), lay, tuple(getattr(ref, n) for n in names))
+    blind = eqx.tree_at(lambda m: m.vel, lay, None)
+    sx = (jnp.exp(MEAN), 0.0, jnp.exp(MEAN))   # log_scale = MEAN: T_n = 1, a sane-sized layer
+    x = jnp.array([0.4, -0.7, 0.2, -0.1, 0.55])
+    c0, cg = _cx_cond(0.0, 0.0, *sx), _cx_cond(0.02, -0.01, *sx)
+    assert jnp.allclose(lay.transform_and_log_det(x, c0)[0], blind.transform_and_log_det(x, c0)[0], atol=1e-12)
+    assert abs(lay.transform_and_log_det(x, c0)[1] - blind.transform_and_log_det(x, c0)[1]) < 1e-9
+    y, lad = lay.transform_and_log_det(x, cg)
+    assert float(jnp.max(jnp.abs(y - blind.transform_and_log_det(x, cg)[0]))) > 1e-5, "the cancellation must act at g != 0"
+    xr, lad_i = lay.inverse_and_log_det(y, cg)
+    assert jnp.allclose(xr, x, atol=1e-9) and abs(lad + lad_i) < 1e-9, f"roundtrip off: {xr - x}"
+    z = blind.transform_and_log_det(x, c0)[0]
+    xi = S.transform(z, c0)
+    path = lambda g, l: l.inverse_and_log_det(S.inverse(xi, _cx_cond(g, 0.0, *sx)), _cx_cond(g, 0.0, *sx))[0]
+    one = lambda l: jax.jvp(lambda g: path(g, l), (0.0,), (1.0,))[1]
+    v = jax.jvp(lambda g: S.inverse(xi, _cx_cond(g, 0.0, *sx)), (0.0,), (1.0,))[1]
+    assert jnp.allclose(one(lay), v, rtol=1e-8, atol=1e-10), f"response {one(lay)} vs template velocity {v}"
+    assert float(jnp.max(jnp.abs(one(blind) - v))) > 1e-4, "without vel the layer's implicit response must differ"

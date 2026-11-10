@@ -72,8 +72,9 @@ def test_quadrature_matches_independent_reference(r):
 
 
 def test_point_source_limit_matches_POINT_SOURCE_MC():
-    got = float(concentration_phi(jnp.asarray(POINT_SOURCE, dtype=jnp.float64))) / POINT_SOURCE
-    assert abs(got / POINT_SOURCE_MC - 1.0) < 1e-3, got
+    # Phi is fit for the OLD window (its ceilings 3.692575 / 6.662089), whatever the process's POINT_SOURCE is.
+    got = float(concentration_phi(jnp.asarray(3.692575, dtype=jnp.float64))) / 3.692575
+    assert abs(got / 6.662089 - 1.0) < 1e-3, got
 
 
 def test_round_trip():

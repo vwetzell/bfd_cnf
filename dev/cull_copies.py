@@ -52,8 +52,9 @@ if __name__ == "__main__":
               f"Mf<0 {why[0]}, Mr<0 {why[1]}, |e|>1 {why[3]} (overlapping); Mc<0 {why[2]} not culled")
         print(f"templates with any unphysical copy {(bad > 0).sum()}; with >= {frac:.1%}: {drop_tpl.sum()} "
               f"of {n_gal} -> all their copies dropped ({tot[drop_tpl].sum():.0f} copies)")
-        print(f"bad-fraction quantiles among templates with any: "
-              f"p50 {np.median(f_bad[bad > 0]):.4f} p90 {np.percentile(f_bad[bad > 0], 90):.4f} max {f_bad.max():.4f}")
+        if (bad > 0).any():
+            print(f"bad-fraction quantiles among templates with any: "
+                  f"p50 {np.median(f_bad[bad > 0]):.4f} p90 {np.percentile(f_bad[bad > 0], 90):.4f} max {f_bad.max():.4f}")
         kept = 0
         with fitsio.FITS(dst, "rw", clobber=True) as g:
             for a in range(0, n_cp, CHUNK):

@@ -2,6 +2,8 @@
 sheared-template-noise coupling, from pure-noise stamps.
 
   python dev/noise_G.py TEMPLATES.fits OUT.npz [N]
+  python dev/noise_G.py TEMPLATES.fits OUT.npz --obs SEED E1 E2 SIGMA NOISE SD_E1 SD_E2 SD_SIGMA SD_NOISE
+      (per-row PSF/noise templates: exact per-template G, `_block_exact`; the obs args are the sim's)
 
 A noisy template's dm_dg (bfd getTemplate) shears its own pixel noise, and that noise is
 correlated with the moment noise.  A layer regressed onto D_T therefore learns
@@ -43,7 +45,56 @@ def _block(args):
     return gm, cff
 
 
+_OBS = None   # (seed, mean 4-tuple, sd 4-tuple) of the template catalog, set in main() before the Pool forks
+
+
+def _block_exact(args):
+    """Per-template G, exact: bfd's getTemplate is linear in kval and white noise has
+    E[Re kval(k) Re kval(k')] = kvar(k) delta_kk' (getCovariance's own sum), so
+    E[dm_dg[g, i] m_j] = the DG_g column of getTemplate evaluated on kval := f_j kvar.
+    Shift-invariant (circular noise), so measured about the stamp centre."""
+    from bfd.pqr import Pqr
+    lo, hi = args
+    seed, mean, sd = _OBS
+    obs = sim.sample_obs(hi, seed, mean, sd)[lo:hi]
+    cov = fitsio.read(_TPATH, columns=["cov"], rows=np.arange(lo, hi))["cov"]
+    wt = bfd.KBlackmanHarris(weightSigma=sim.WEIGHT_SIGMA)
+    zero = np.zeros((sim.STAMP_N, sim.STAMP_N))
+    gsum, csum = np.zeros((2, 5, 5)), 0.0
+    for r, o in enumerate(obs):
+        sim.PSF_E, sim.PSF_SIGMA = (float(o["psf_e1"]), float(o["psf_e2"])), float(o["psf_sigma"])
+        mc = sim._measure(zero, wt, float(o["noise_sigma"]), recenter=False)
+        c = mc.getCovariance().pack()
+        assert np.allclose(c, cov[r], rtol=1e-5), f"row {lo + r}: obs stream does not reproduce the catalog's C_M"
+        mc._set_wt_f()
+        for j in range(5):
+            mc._kval = (mc._wt_f_even[j] * mc._kvar).astype(complex)
+            e = np.asarray(mc.getTemplate(0.0, 0.0).even, float)
+            gsum[:, :, j] += e[:, [Pqr.DG1, Pqr.DG2]].T
+        csum += c[0]
+    return gsum, csum
+
+
+def main_exact(tpath, out, seed, mean, sd):
+    """Templates with per-row PSF/noise (sim --obs-sd): G_i exact per template; saves
+    mean_i G_i / mean_i C_ff,i, so bias.template_noise_g's cbar G is mean_i G_i exactly."""
+    global _OBS, _TPATH
+    _OBS, _TPATH = (seed, mean, sd), tpath
+    n = fitsio.read_header(tpath, 1)["NAXIS2"]
+    step = 2000
+    with Pool(int(os.environ.get("NPROC", 24))) as pool:
+        parts = pool.map(_block_exact, [(a, min(a + step, n)) for a in range(0, n, step)])
+    G, cff = sum(p[0] for p in parts) / n, sum(p[1] for p in parts) / n
+    np.savez(out, G=G / cff, n=n, tmpl=os.path.basename(tpath), exact=True)
+    print(f"wrote {out}: exact per-template G, mean over {n} templates, per unit mean C_ff; g1 rows f r 1 2 c x cols f r 1 2 c:")
+    print(np.array2string(G[0] / cff, precision=4, suppress_small=True))
+
+
 def main():
+    if len(sys.argv) > 3 and sys.argv[3] == "--obs":
+        # noise_G.py TEMPLATES OUT --obs SEED E1 E2 SIGMA NOISE SD_E1 SD_E2 SD_SIGMA SD_NOISE
+        v = [float(x) for x in sys.argv[4:13]]
+        return main_exact(sys.argv[1], sys.argv[2], int(v[0]), tuple(v[1:5]), tuple(v[5:9]))
     tpath, out = sys.argv[1], sys.argv[2]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 200_000
     h = fitsio.read_header(tpath, 1)

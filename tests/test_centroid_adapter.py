@@ -47,11 +47,15 @@ def _de_zero(net, key, scale=0.05):
     return eqx.tree_at(lambda n: (n.layers[-1].weight, n.layers[-1].bias), net, (w, b))
 
 
-def _adapter(key, zero_init=True, scale=0.05):
-    lay = CentroidShearAdapter(key, nn_width=16, nn_depth=2, log_scale_mean=MEAN, e_max=EMAX)
+def _adapter(key, zero_init=True, scale=0.05, order2=False, first=True):
+    lay = CentroidShearAdapter(key, nn_width=16, nn_depth=2, log_scale_mean=MEAN, e_max=EMAX, order2=order2)
     if zero_init:
         return lay
-    return eqx.tree_at(lambda l: l.net, lay, _de_zero(lay.net, jr.fold_in(key, 99), scale))
+    if first:
+        lay = eqx.tree_at(lambda l: l.net, lay, _de_zero(lay.net, jr.fold_in(key, 99), scale))
+    if order2:
+        lay = eqx.tree_at(lambda l: l.net2, lay, _de_zero(lay.net2, jr.fold_in(key, 98), scale))
+    return lay
 
 
 def _cx_cond(g1, g2, C00, C01, C11):
@@ -91,13 +95,13 @@ def test_adapter_identity_at_g_zero_even_with_de_zeroed_weights():
     assert jnp.allclose(ld_i, 0.0, atol=1e-10)
 
 
-def test_adapter_joint_rotation_covariance():
+def test_adapter_joint_rotation_covariance(order2=False):
     """Rotate the frame by phi: (z3,z4) [galaxy e], g and Sigma_X's E all
     carry spin 2 (rotate by 2*phi in this chart, since `spin2_bound` is a
     radial -- same-angle -- reparametrisation of the physical ellipticity);
     the three spin-0 outputs (z0,z1,z2) must stay exactly unchanged and
     (z3,z4) must rotate the SAME way the input galaxy ellipticity did."""
-    lay = _adapter(jr.key(2), zero_init=False)
+    lay = _adapter(jr.key(2), zero_init=False, order2=order2)
     phi = 0.37
 
     e1, e2 = spin2_unbound(Z[3], Z[4])
@@ -123,12 +127,12 @@ def test_adapter_joint_rotation_covariance():
         "spin-2 output must rotate by 2*phi, same as the input ellipticity"
 
 
-def test_adapter_parity():
+def test_adapter_parity(order2=False):
     """(z4, g2, C01) -> (-z4, -g2, -C01) must map output z4 -> -z4 and leave
     every other output slot unchanged -- the standard parity transform for
     spin-2 fields in this chart (g, e, E all conjugate, see
     `models/shear.py`'s own docstring)."""
-    lay = _adapter(jr.key(3), zero_init=False)
+    lay = _adapter(jr.key(3), zero_init=False, order2=order2)
     y, _ = lay.transform_and_log_det(Z, COND)
     zp = Z.at[4].set(-Z[4])
     condp = COND.at[1].set(-COND[1]).at[3].set(-COND[3])
@@ -138,8 +142,8 @@ def test_adapter_parity():
         assert jnp.allclose(yp[i], y[i], atol=1e-10), f"slot {i}: {yp[i]} vs {y[i]}"
 
 
-def test_adapter_roundtrip_and_logdet():
-    lay = _adapter(jr.key(4), zero_init=False, scale=0.05)
+def test_adapter_roundtrip_and_logdet(order2=False):
+    lay = _adapter(jr.key(4), zero_init=False, scale=0.05, order2=order2)
     for h in (0.02, 0.05):
         cond = _cx_cond(0.9 * h, -0.4 * h, 1.0, 0.1, 1.2)
         y, lad_f = lay.transform_and_log_det(Z, cond)
@@ -203,14 +207,15 @@ def test_sigmax_g_blind_ignores_g():
 SIGMA_X = jnp.asarray([1.155e4, 0.0, 1.155e4])
 
 
-def _synthetic_flow():
+def _synthetic_flow(order2=False, scale_inv=False):
     key = jr.key(0)
     m = np.asarray(
         jr.uniform(key, (512, 5), minval=jnp.asarray([2e3, 6e3, -5e2, -5e2, 3e4]),
                    maxval=jnp.asarray([9e3, 2.4e4, 5e2, 5e2, 1.2e5])), np.float64)
     m = m[np.asarray(in_domain(jnp.asarray(m)))]
     assert len(m) > 64, len(m)
-    flow = bulk.build_flow(key, m, shear=True, centroid=True, adapter=True)
+    flow = bulk.build_flow(key, m, shear=True, centroid=True, adapter=True, adapter_order2=int(order2),
+                           scale_inv=int(scale_inv))
 
     # De-zero the SigmaXBlockLayer's, the adapter's and the shear coefficient
     # net's last layers with SMALL random weights -- a trained-but-untested
@@ -230,6 +235,8 @@ def _synthetic_flow():
 
     ad = bij[ad_idx]
     ad = eqx.tree_at(lambda l: l.net, ad, _de_zero(ad.net, jr.key(11), 0.03))
+    if order2:
+        ad = eqx.tree_at(lambda l: l.net2, ad, _de_zero(ad.net2, jr.key(13), 0.03))
 
     sh = bij[sh_idx]
     sh = eqx.tree_at(lambda l: l.coeffs.net, sh,
@@ -242,8 +249,8 @@ def _synthetic_flow():
     return flow, m
 
 
-def test_peel_equivalence_value_grad_hess():
-    flow, m = _synthetic_flow()
+def test_peel_equivalence_value_grad_hess(order2=False, scale_inv=False):
+    flow, m = _synthetic_flow(order2, scale_inv)
     rng = np.random.default_rng(0)
     m_is = jnp.asarray(m[rng.choice(len(m), 3, replace=False)])
     draws = jnp.asarray(m[rng.choice(len(m), 64, replace=False)])
@@ -273,6 +280,146 @@ def test_peel_equivalence_value_grad_hess():
         assert jnp.allclose(h0, h1, rtol=1e-6, atol=1e-4), (h0, h1)
 
 
+def test_taylor_peel_matches_autodiff(order2=False, scale_inv=False):
+    """`bias.log_conv_is_taylor` (adapter + shear taken out of the g-autodiff) against `log_conv_is` on the same
+    peeled flow: value, gradient and Hessian at g = 0 (2026-11-01: the peel had no test of its own)."""
+    flow, m = _synthetic_flow(order2, scale_inv)
+    rng = np.random.default_rng(1)
+    m_is = jnp.asarray(m[rng.choice(len(m), 2, replace=False)])
+    draws = jnp.asarray(m[rng.choice(len(m), 64, replace=False)])
+    flow_g, peel = bias.split_centroid(flow)
+    z, ld = bias.centroid_transform(peel, draws, SIGMA_X, to_host=False)
+    ok = bias.in_domain(draws)
+    tl = bias.taylor_layers(flow_g)
+    assert tl is not None and tl[0] is not None
+    for m_i in m_is:
+        f_ad = lambda g: bias.log_conv_is(flow_g, m_i, z, ld, bias.condition(g, SIGMA_X), ok=ok)
+        f_tl = lambda g: bias.log_conv_is_taylor(tl, flow_g.base_dist, m_i, z, ld, g, SIGMA_X, ok)
+        (v0, g0, h0), (v1, g1, h1) = bias._val_grad_hess(f_ad), bias._val_grad_hess(f_tl)
+        assert jnp.allclose(v0, v1, rtol=1e-9, atol=1e-9), (v0, v1)
+        assert jnp.allclose(g0, g1, rtol=1e-7, atol=1e-8), (g0, g1)
+        assert jnp.allclose(h0, h1, rtol=1e-6, atol=1e-7), (h0, h1)
+
+
+# ---------------------------------------------------------------------------
+# SECOND-ORDER ADAPTER TERM (`order2=True`, `--adapter-order2`, 2026-11-05)
+# ---------------------------------------------------------------------------
+
+def test_order2_identity_at_g_zero():
+    lay = _adapter(jr.key(21), zero_init=False, order2=True)
+    y, ld = lay.transform_and_log_det(Z, COND0)
+    assert jnp.allclose(y, Z, atol=1e-10) and jnp.allclose(ld, 0.0, atol=1e-10), (y, ld)
+
+
+def test_order2_is_exactly_quadratic():
+    """first-order net zero, second-order net live: w(z, g) is even and exactly quadratic in g"""
+    lay = _adapter(jr.key(22), zero_init=False, order2=True, first=False)
+    w = lambda g: lay._w(Z, _cx_cond(g[0], g[1], 1.0, 0.1, 1.2))
+    g = jnp.array([0.012, -0.007])
+    assert jnp.abs(w(g)).max() > 0
+    assert jnp.allclose(w(-g), w(g), rtol=1e-12, atol=1e-15)
+    assert jnp.allclose(w(2 * g), 4 * w(g), rtol=1e-12, atol=1e-15)
+
+
+def test_order2_rotation_parity_roundtrip():
+    test_adapter_joint_rotation_covariance(order2=True)
+    test_adapter_parity(order2=True)
+    test_adapter_roundtrip_and_logdet(order2=True)
+
+
+def test_order2_peel_and_taylor():
+    test_peel_equivalence_value_grad_hess(order2=True)
+    test_taylor_peel_matches_autodiff(order2=True)
+
+
+def test_order2_decoupling_gradient():
+    """centroid.py's `_order2_chain` pattern: every leaf stop-gradiented except the adapter's net2 -> a loss on the
+    chain's symmetric second difference has EXACTLY zero gradient on the first-order net and nonzero on net2."""
+    flow, m = _synthetic_flow(order2=True)
+    ad_of = lambda f: next(b for b in f.bijection.bijection.bijections if isinstance(b, CentroidShearAdapter))
+    pts = jnp.asarray(m[:8])
+
+    def loss(f):
+        sg = jax.tree.map(lambda v: jax.lax.stop_gradient(v) if eqx.is_array(v) else v, f)
+        sg = eqx.tree_at(lambda q: ad_of(q).net2, sg, ad_of(f).net2)
+        z = lambda g: jax.vmap(lambda x: sg.bijection.inverse(x, bias.condition(g, SIGMA_X)))(pts)
+        h = jnp.array([0.02, 0.0])
+        return jnp.sum((z(h) + z(-h) - 2 * z(jnp.zeros(2))) ** 2)
+
+    grads = eqx.filter_grad(loss)(flow)
+    g1 = jax.tree.leaves(eqx.filter(ad_of(grads).net, eqx.is_array))
+    g2 = jax.tree.leaves(eqx.filter(ad_of(grads).net2, eqx.is_array))
+    assert all(jnp.all(x == 0) for x in g1), "the second-order loss moved the first-order net"
+    assert any(jnp.any(x != 0) for x in g2), "the second-order loss does not reach net2"
+
+
+def test_order2_split_clip():
+    """centroid._order2_split_opt: a huge net2 gradient on one step must not change the first-order nets' updates
+    (one global-norm clip over everything did: it rescaled them batch by batch)."""
+    import optax
+    import centroid as C
+    flow, _ = _synthetic_flow(order2=True)
+    params = (eqx.filter(flow, eqx.is_inexact_array), None)
+    base = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(1e-3))
+    leaves = lambda t: jax.tree.leaves(eqx.filter(t, eqx.is_inexact_array))
+    key = jr.key(3)
+
+    def grads(scale2, k):
+        g = jax.tree.map(lambda v: jr.normal(jr.fold_in(k, v.size), v.shape, v.dtype), params)
+        return eqx.tree_at(lambda p: C._adapter_layer(p[0]).net2, g, replace_fn=lambda t: jax.tree.map(lambda v: scale2 * v, t))
+
+    def run(opt, scales):
+        st, ups = opt.init(params), []
+        for i, s2 in enumerate(scales):
+            u, st = opt.update(grads(s2, jr.fold_in(key, i)), st, params)
+            ups.append(u)
+        return ups
+
+    main = lambda u: leaves(eqx.tree_at(lambda p: C._adapter_layer(p[0]).net2, u, replace_fn=lambda t: None))
+    ref = run(base, [0.0, 0.0])                        # net2 silent: the first-order reference
+    split = run(C._order2_split_opt(base, params), [1e6, 0.0])
+    joint = run(base, [1e6, 0.0])
+    for a, b in zip(main(ref[1]), main(split[1])):
+        assert jnp.allclose(a, b, rtol=1e-6, atol=0), "split clip: net2 still moves the first-order update"
+    assert not all(jnp.allclose(a, b, rtol=1e-3) for a, b in zip(main(ref[1]), main(joint[1]))), \
+        "joint clip should have coupled them (test not sensitive)"
+
+
+def test_scale_inv_symmetry():
+    """`scale_inv`: the centroid stage (SigmaXBlockLayer + adapter, both directions, de-zeroed weights, anisotropic
+    Sigma_X, g != 0) obeys the exact centroid-marginalisation symmetry G(c M; g, c^2 Sigma_X) = c G(M; g, Sigma_X)
+    -- and the old layer does not (so the check is sensitive)."""
+    sx = jnp.asarray([1.155e4, 900.0, 1.0e4])
+    g = jnp.asarray([0.02, -0.01])
+    viol = {}
+    for si in (True, False):
+        flow, m = _synthetic_flow(order2=True, scale_inv=si)
+        bij = flow.bijection.bijection.bijections
+        chart = bij[0]
+        lay = next(b for b in bij if isinstance(b, SigmaXBlockLayer))
+        ad = next(b for b in bij if isinstance(b, CentroidShearAdapter))
+        assert lay.scale_inv == si and ad.scale_inv == si
+        cond = lambda s_: jnp.concatenate([g, s_])
+        gen = lambda M, s_: chart.inverse(lay.inverse(ad.inverse(chart.transform(M), cond(s_)), cond(s_)))
+        fwd = lambda M, s_: chart.inverse(ad.transform(lay.transform(chart.transform(M), cond(s_)), cond(s_)))
+        worst = 0.0
+        for M in jnp.asarray(m[:6]):
+            for f in (gen, fwd):
+                base = f(M, sx) - M
+                for c in (0.7, 1.4):
+                    r = f(c * M, c ** 2 * sx) / c - M
+                    worst = max(worst, float(jnp.max(jnp.abs(r - base) / jnp.max(jnp.abs(base)))))
+        viol[si] = worst
+    assert viol[True] < 1e-4, f"scale_inv layer breaks the symmetry: {viol[True]:.2e} of the shift"
+    assert viol[False] > 1e-2, f"old layer unexpectedly symmetric ({viol[False]:.2e}): test not sensitive"
+
+
+def test_scale_inv_peel_and_taylor():
+    """bias.py's peeled / Taylor-peeled g=0 value, gradient and Hessian on a `--sx-scale-inv` (+ order2) flow."""
+    test_peel_equivalence_value_grad_hess(order2=True, scale_inv=True)
+    test_taylor_peel_matches_autodiff(order2=True, scale_inv=True)
+
+
 if __name__ == "__main__":
     test_adapter_identity_at_zero_init()
     test_adapter_identity_at_g_zero_even_with_de_zeroed_weights()
@@ -282,4 +429,13 @@ if __name__ == "__main__":
     test_adapter_finite_at_e_zero_float32()
     test_sigmax_g_blind_ignores_g()
     test_peel_equivalence_value_grad_hess()
+    test_taylor_peel_matches_autodiff()
+    test_order2_identity_at_g_zero()
+    test_order2_is_exactly_quadratic()
+    test_order2_rotation_parity_roundtrip()
+    test_order2_peel_and_taylor()
+    test_order2_decoupling_gradient()
+    test_order2_split_clip()
+    test_scale_inv_symmetry()
+    test_scale_inv_peel_and_taylor()
     print("ok")

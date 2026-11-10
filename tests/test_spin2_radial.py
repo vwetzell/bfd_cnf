@@ -199,3 +199,90 @@ def test_unbent_layer_is_exactly_the_old_pure_scale():
     assert np.allclose(lad, 2.0 * jnp.log(s), atol=1e-12)
     # and it must not read q at all
     assert lay.net.layers[0].weight.shape[1] == 3
+
+
+# --- `mono` bend (2026-10-29): monotone by construction -------------------------------------------------------------
+
+def mono_layer(seed=0, scale=1.0):
+    """`scale` multiplies every weight: an adversarial net, far from any trained one."""
+    lay = Spin2CouplingLayer(jr.key(seed), 16, 2, jax.nn.silu, bend=True, mono=True)
+    return jax.tree_util.tree_map(lambda a: a * scale if eqx.is_array(a) else a, lay)
+
+
+def mono_of(lay, x):
+    def one(v):
+        q = v[3] ** 2 + v[4] ** 2
+        return 1.0 + 2.0 * q * jax.grad(lambda t: lay._h(v, t))(q)
+    return np.asarray(jax.vmap(one)(x))
+
+
+@pytest.mark.parametrize("seed,scale", [(0, 1.0), (1, 30.0), (2, -30.0), (3, 300.0)])
+def test_mono_bend_cannot_fold(seed, scale):
+    """d log T / d log q > 0.1 for ANY weights and any |e|, including far outside the envelope -- the bound the
+    free bend lacked (it folded on 6 of 8 production bulks, FINAL_VALIDATION_RESULTS.md 5.10)."""
+    lay = mono_layer(seed, scale)
+    x = jnp.concatenate([points(4096, seed=seed + 20, e_scale=4.0),
+                         jnp.array([[0.4, -0.9, 1.3, m, 0.0] for m in (1e-6, 1e-2, 7.0, 1e3, 1e6)])])
+    assert mono_of(lay, x).min() > 0.1
+    lad = jax.vmap(lambda v: lay.transform_and_log_det(v)[1])(x)
+    assert np.all(np.isfinite(np.asarray(lad)))
+    assert check_monotone(lay, x) == 0.0
+
+
+@pytest.mark.parametrize("scale", [1.0, 30.0])
+def test_mono_log_det_matches_autodiff(scale):
+    lay = mono_layer(5, scale)
+    f = lambda v: lay.transform_and_log_det(v)[0]
+    lad = jax.vmap(lambda v: lay.transform_and_log_det(v)[1])(points())
+    num = jax.vmap(lambda v: jnp.linalg.slogdet(jax.jacfwd(f)(v))[1])(points())
+    assert np.allclose(lad, num, atol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1.0, 30.0])
+def test_mono_round_trip_and_inverse_log_det(scale):
+    lay, x = mono_layer(6, scale), points(e_scale=2.0)
+    y, lad_f = jax.vmap(lambda v: lay.transform_and_log_det(v))(x)
+    back, lad_i = jax.vmap(lambda v: lay.inverse_and_log_det(v))(y)
+    assert np.allclose(back, x, atol=1e-6)
+    assert np.allclose(lad_i, -lad_f, atol=1e-6)
+
+
+def test_mono_starts_near_unbent_and_reaches_the_slope_the_data_need():
+    """At initialisation the bend is ~ the old pure scale (|d log T/d log q - 1| small); driving the conditioner's
+    output biases opens it to d log T / d log q > 2.5 (the data ask for ~2) and down toward the 0.1 floor."""
+    lay = mono_layer(7)
+    x = points(512, e_scale=2.0)
+    assert np.abs(mono_of(lay, x) - 1.0).max() < 0.25
+    from models.bijections import _MONO_J
+    J = _MONO_J
+    up = jnp.concatenate([jnp.array([0.0, -50.0]), jnp.full(J, 50.0), jnp.full(J, 50.0), jnp.zeros(J)])
+    hi = eqx.tree_at(lambda l: l.net.layers[-1].bias, lay, up)
+    hi = eqx.tree_at(lambda l: l.net.layers[-1].weight, hi, jnp.zeros_like(lay.net.layers[-1].weight))
+    q0 = jnp.array([[0.3, -0.7, 1.1, float(np.sqrt(np.expm1(1.0986))), 0.0]])      # u = 0: every unit at its steepest
+    assert mono_of(hi, q0)[0] > 2.5
+    down = up.at[1].set(50.0).at[2:2 + J].set(-50.0)
+    lo = eqx.tree_at(lambda l: l.net.layers[-1].bias, hi, down)
+    assert 0.1 < mono_of(lo, jnp.array([[0.3, -0.7, 1.1, 30.0, 0.0]]))[0] < 0.2
+
+
+def test_flow_without_mono_is_the_old_flow():
+    """Old checkpoints deserialise unchanged: mono_bend=0 builds the identical pytree."""
+    import bulk
+    m = np.exp(np.random.default_rng(0).normal(size=(4000, 5)) * 0.1 + np.array([8.0, 7.0, 3.0, 3.0, 8.5]))
+    a, b = bulk.build_flow(jr.key(0), m), bulk.build_flow(jr.key(0), m, mono_bend=0)
+    assert jax.tree_util.tree_structure(a) == jax.tree_util.tree_structure(b)
+    la, lb = jax.tree_util.tree_leaves(eqx.filter(a, eqx.is_array)), jax.tree_util.tree_leaves(eqx.filter(b, eqx.is_array))
+    assert all(np.array_equal(u, v) for u, v in zip(la, lb))
+    c = bulk.build_flow(jr.key(0), m, mono_bend=1)
+    mono = [l.spin2.mono for l in c.bijection.bijection.bijections if hasattr(l, "spin2")]
+    assert mono == [True] + [False] * (len(mono) - 1)
+
+
+def test_jacobian_penalty_runs_on_a_mono_flow():
+    """bulk.py --jac-weight's conditioner penalty must feed the mono bend's net its own (spin-0) input --
+    the first fold-free chains died here (dot_general (3,) vs (4,))."""
+    import bulk
+    m = np.exp(np.random.default_rng(0).normal(size=(4000, 5)) * 0.1 + np.array([8.0, 7.0, 3.0, 3.0, 8.5]))
+    for mb in (0, 1):
+        f = bulk.build_flow(jr.key(0), m, mono_bend=mb)
+        assert np.isfinite(float(bulk.bulk_jacobian_penalty(f, jnp.asarray(m[:64]))))

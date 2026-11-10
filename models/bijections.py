@@ -51,7 +51,10 @@ from paramax import Parameterize, AbstractUnwrappable, non_trainable, unwrap
 # flow has to learn instead of one the chart handles for free.  It also made the
 # "nothing lies above the ceiling" check vacuous.  3.692575 is the value for the
 # second-order-safe window now in bfd/weightfunction.py.
-POINT_SOURCE = 3.692575
+# BFD_POINT_SOURCE overrides it for catalogs measured with another window (BFD_WEIGHT=harris, dev/desv_harris.sh).
+# 2026-11-06: default = the current window (bfd [0.34, 0.4825, 0.16, 0.0175], kmax sqrt(1.28) pi/sigma) -- every current
+# catalog; was 3.692575 (the 10-20 window).  Catalogs and flows record theirs (check_point_source).
+POINT_SOURCE = float(os.environ.get("BFD_POINT_SOURCE", 3.901137))
 
 # Mc/Mr ceiling, by the identical argument: a point source has Itilde/T = 1
 # everywhere, so its moments are the pure weight moments and
@@ -65,7 +68,27 @@ POINT_SOURCE = 3.692575
 # THIS IS A PROPERTY OF THE WEIGHT FUNCTION and must be recomputed whenever
 # the weight changes, same as POINT_SOURCE above -- see that comment for what
 # happens when it goes stale.
-POINT_SOURCE_MC = 6.662089
+# BFD_POINT_SOURCE_MC overrides it like BFD_POINT_SOURCE: bfd's old Harris window (BFD_WEIGHT=harris) gives 7.291729
+# (bfd MomentCalculator on a unit deconvolved point source, 2026-10-22).  Left at 6.662 it put 27.5% of the Harris
+# templates outside the support bias.py imposes on its draws -- the compact end, Mr/Mf 3.2-3.5.
+POINT_SOURCE_MC = float(os.environ.get("BFD_POINT_SOURCE_MC", 7.100407))   # 2026-11-06: was 6.662089 (10-20 window)
+_PS_WARNED = set()
+
+
+def check_point_source(stored, where):
+    """`stored` = (Mr/Mf, Mc/Mr) point-source ceilings that a catalog (FITS header PSRC, PSRC_MC) or a flow (sidecar
+    "point_source") was made with; this process's POINT_SOURCE / POINT_SOURCE_MC must equal them (2026-11-06).  A stale
+    ceiling silently moves the chart's support boundary (FINAL_VALIDATION_RESULTS.md: R_s 2.7 instead of 0.1), so a
+    mismatch raises; files written before the stamp (stored None) warn once."""
+    if stored is None:
+        if where not in _PS_WARNED:
+            _PS_WARNED.add(where)
+            print(f"WARNING: {where} records no point-source constants; assuming {POINT_SOURCE} / {POINT_SOURCE_MC}")
+        return
+    ps, mc = (float(x) for x in stored)
+    if abs(ps / POINT_SOURCE - 1) > 1e-6 or abs(mc / POINT_SOURCE_MC - 1) > 1e-6:
+        raise ValueError(f"{where} was made with point-source constants {ps:.6f} / {mc:.6f}, this process uses "
+                         f"{POINT_SOURCE} / {POINT_SOURCE_MC}: export BFD_POINT_SOURCE={ps:.6f} BFD_POINT_SOURCE_MC={mc:.6f}")
 
 # ---------------------------------------------------------------------------
 # Concentration slot: Phi(r) = Mc/Mf of the isotropic Gaussian galaxy with
@@ -74,25 +97,26 @@ POINT_SOURCE_MC = 6.662089
 #
 # RULE: the chart is ANALYTIC -- no Newton solves.  The r -> tau inversion is
 # done OFFLINE by `dev/fit_concentration_phi.py`, which fits 4 L''(tau(r)) by a
-# degree-16 Chebyshev series on [_PHI_LO, POINT_SOURCE] (max error 3e-9, below
+# degree-16 Chebyshev series on [_PHI_LO, _PHI_HI] (max error 3e-9, below
 # float32).  Rerun it whenever the weight changes, like POINT_SOURCE.
 # Past the ceiling tau is 0, so Phi = r^2 + 4 L''(0): continuous, and what the
 # old Newton solve (tau floored) returned there too.
 _PHI_LO = 0.2
+_PHI_HI = 3.692575   # fit domain = the OLD (pre-10-20) window's ceiling; phi mode only reads pre-10-19 (old-window) checkpoints
 _PHI_CHEB = np.array([4.5535647081633162, 5.6005110376959966, 0.956236998073689, -0.14122608159490377, -0.007261380903319817, 0.0034690538586551476, 7.7046442306933833e-06, -0.00018173476469048394, 2.2440947079721744e-05, 1.0732984557210446e-05, -3.8327364567307496e-06, -3.0069210082646145e-07, 4.7020234064157572e-07, -7.6094934123922515e-08, -3.735577602317745e-08, 1.9762318992030473e-08, -7.4780762313491637e-10])
-_PHI_AT_PS = float(np.polynomial.chebyshev.Chebyshev(_PHI_CHEB, domain=[_PHI_LO, POINT_SOURCE])(POINT_SOURCE))
+_PHI_AT_PS = float(np.polynomial.chebyshev.Chebyshev(_PHI_CHEB, domain=[_PHI_LO, _PHI_HI])(_PHI_HI))
 
 
 def concentration_phi(r):
     """Phi(r) = Mc/Mf for an isotropic Gaussian galaxy with Mr/Mf = r (see above)."""
     r = jnp.asarray(r)
-    t = (2.0 * jnp.minimum(r, POINT_SOURCE) - (POINT_SOURCE + _PHI_LO)) / (POINT_SOURCE - _PHI_LO)
+    t = (2.0 * jnp.minimum(r, _PHI_HI) - (_PHI_HI + _PHI_LO)) / (_PHI_HI - _PHI_LO)
     # Clenshaw recurrence: analytic, differentiable, any shape/dtype.
     b1 = b2 = jnp.zeros_like(t)
     for c in _PHI_CHEB[:0:-1]:
         b1, b2 = 2.0 * t * b1 - b2 + c, b1
     lpp4 = t * b1 - b2 + _PHI_CHEB[0]
-    return r * r + jnp.where(r < POINT_SOURCE, lpp4, _PHI_AT_PS)
+    return r * r + jnp.where(r < _PHI_HI, lpp4, _PHI_AT_PS)
 
 
 _SPIN2_SERIES_EPS = 1e-4
@@ -142,6 +166,27 @@ def _tanh_over_s(s):
 #: BFD_LEGACY_CHART=1 restores the old |e| < 1 chart, for checkpoints written
 #: before this (they carry no `e_max_tag` leaf, so they fail loudly otherwise).
 E_MAX = 1.0 if os.environ.get("BFD_LEGACY_CHART") == "1" else 0.95
+
+#: Chart slot 2 (2026-10-19, user): the dimensionless concentration Mc Mf / Mr^2 -- invariant under flux and
+#: dilation (Mf ~ F, Mr ~ F s^2, Mc ~ F s^4), analytic, no fitted Phi.  BFD_MC_CHART=phi restores the old
+#: Mc/Mr - Phi(Mr/Mf)/(Mr/Mf) slot for checkpoints written before this (they carry no `conc_tag` leaf).
+MC_CHART_PHI = os.environ.get("BFD_MC_CHART") == "phi"
+
+
+def conc_slot(Mf, Mr, Mc):
+    """Chart slot 2, un-standardised (see MC_CHART_PHI)."""
+    if MC_CHART_PHI:
+        r = Mr / Mf
+        return Mc / Mr - concentration_phi(r) / r
+    return Mc * Mf / (Mr * Mr)
+
+
+def conc_slot_inv(Mf, Mr, z2):
+    """Mc from chart slot 2 (inverse of `conc_slot`)."""
+    if MC_CHART_PHI:
+        r = Mr / Mf
+        return (z2 + concentration_phi(r) / r) * Mr
+    return z2 * Mr * Mr / Mf
 
 
 def spin2_bound(e1, e2):
@@ -629,7 +674,8 @@ def sas_log_deriv(x, p):
 class RawMomentStandardize(AbstractBijection):
     """
     Raw x = [Mf, Mr, M1, M2, Mc]   (bfd's even-moment order)
-    Transformed z0 = [log10(Mf), Mr/Mf, Mc/Mr - Phi(Mr/Mf)/(Mr/Mf), w1, w2]
+    Transformed z0 = [log10(Mf), Mr/Mf, Mc Mf/Mr^2, w1, w2]   (slot 2: `conc_slot`; the paragraph below on
+    Mc/Mr - Phi(Mr/Mf)/(Mr/Mf) describes the BFD_MC_CHART=phi legacy slot)
     where (w1, w2) = spin2_bound(M1/Mr, M2/Mr) is the bounded radial
     reparameterisation of the raw ellipticity described below, not the bare
     ratio.
@@ -718,11 +764,14 @@ class RawMomentStandardize(AbstractBijection):
     # Checkpoint tag for the E_MAX chart: an int leaf (never trained), absent
     # (None) in legacy mode, so an old checkpoint cannot load into the new chart.
     e_max_tag: jax.Array | None = None
+    # Same for the Mc Mf / Mr^2 slot (`conc_slot`): absent in BFD_MC_CHART=phi mode.
+    conc_tag: jax.Array | None = None
 
     def __init__(self, mean=None, std=None, flux_sas=None):
         self.flux_sas = None if flux_sas is None else tuple(
             float(v) for v in flux_sas)
         self.e_max_tag = None if E_MAX == 1.0 else jnp.array(round(E_MAX * 1e4), jnp.int32)
+        self.conc_tag = None if MC_CHART_PHI else jnp.array(2, jnp.int32)
         """Initialise with optional mean and std for the standardisation step.
 
         Parameters
@@ -786,10 +835,7 @@ class RawMomentStandardize(AbstractBijection):
         if self.flux_sas is not None:
             z0_0 = sas(z0_0, self.flux_sas)
         z0_1 = Mr / Mf
-        # Mc/Mr - Phi(Mr/Mf)/(Mr/Mf): the exact weight-kernel prediction for
-        # Mc/Mr of an isotropic Gaussian galaxy subtracted off, see the class
-        # docstring and `concentration_phi`.
-        z0_2 = Mc / Mr - concentration_phi(z0_1) / z0_1
+        z0_2 = conc_slot(Mf, Mr, Mc)
         # Bounded radial reparameterisation of the raw ellipticity -- see
         # `spin2_bound`'s own docstring.  Replaces the bare ratio so that
         # `hypot(e1, e2) < 1` is a HARD bound on the inverse map, not merely
@@ -823,8 +869,7 @@ class RawMomentStandardize(AbstractBijection):
                else sas_inv(z0[..., 0], self.flux_sas))
         Mf = jnp.exp(l10 * log10_const)
         Mr = z0[..., 1] * Mf
-        # Invert z0_2 = Mc/Mr - Phi(z0_1)/z0_1: Mc/Mr = z0_2 + Phi(z0_1)/z0_1.
-        Mc = (z0[..., 2] + concentration_phi(z0[..., 1]) / z0[..., 1]) * Mr
+        Mc = conc_slot_inv(Mf, Mr, z0[..., 2])
         # Invert z0_3, z0_4 = spin2_bound(M1/Mr, M2/Mr): this is the step
         # that GUARANTEES hypot(M1/Mr, M2/Mr) < 1 for any finite z0[3:5] --
         # see `spin2_unbound`'s docstring.
@@ -861,7 +906,9 @@ class RawMomentStandardize(AbstractBijection):
         # [log10 Mf, Mr/Mf, Mc/Mr - Phi/r, M1/Mr, M2/Mr] (i.e. BEFORE the
         # spin-2 radial bound below): the only nonzero permutation gives
         # 1/(ln10 Mf) * 1/Mf * 1/Mr * 1/Mr * 1/Mr.
-        lad_geom = -(2.0 * jnp.log(Mf) + 3.0 * jnp.log(Mr) + jnp.log(ln10))
+        # Slot 2's diagonal factor: 1/Mr (legacy Mc/Mr - Phi/r) or Mf/Mr^2 (Mc Mf/Mr^2).
+        lad_geom = (-(2.0 * jnp.log(Mf) + 3.0 * jnp.log(Mr) + jnp.log(ln10)) if MC_CHART_PHI
+                    else -(jnp.log(Mf) + 4.0 * jnp.log(Mr) + jnp.log(ln10)))
         # `spin2_bound` composes onto the last two factors of 1/Mr above
         # (the (M1, M2) -> (M1/Mr, M2/Mr) step is untouched, still 1/Mr
         # each): multiply the un-standardised Jacobian by
@@ -1154,6 +1201,21 @@ _Q_EPS = 1e-12
 #: chart standardises each spin-2 slot.
 _W0 = 1.0986122886681098             # log(3) = log1p(2)
 
+#: `mono` bend (2026-10-29): a MONOTONE NEURAL NET in u = log1p(q) - _W0, no knots and no spline.  The spin-0 conditioner
+#: emits the weights of a one-hidden-layer tanh net in u whose weights are sign-constrained:
+#:   h(q) = h_a - c u + sum_j alpha_j tanh(w_j u + beta_j),   alpha_j in (0, _MONO_A/J), w_j in (0, _MONO_W),
+#:   c in (0, _MONO_C) -- all functions of the spin-0 point; where and how sharply it bends is learned.
+#: The tanh sum only rises with u and dlog1p(q)/dlog q = q/(1+q) < 1, so
+#:   d log T / d log q = 1 + 2 q h'(q) > 1 - 2 _MONO_C = 0.1     for every input and weight (it cannot fold;
+#: FINAL_VALIDATION_RESULTS.md 5.10: the free bend folded on 6 of 8 bulks), and < 1 + 2 _MONO_A _MONO_W = 21 (the
+#: steepness ceiling).  The q-part of 2h spans at most 4 _MONO_A = 8 nats plus 2 _MONO_C x the u range; h_a keeps the
+#: free layer's (1e-4, 1e4) range on s^2.  At initialisation alpha, c ~ 2% of their caps: the bend starts ~unbent.
+_MONO_J = 8
+_MONO_A = 2.0
+_MONO_W = 5.0
+_MONO_C = 0.45
+_MONO_B0 = -4.0                     # sigmoid offset of alpha and c at net output 0
+
 
 class Spin2CouplingLayer(AbstractBijection):
     """Radial bijection on the spin-2 (shape) components conditioned on spin-0.
@@ -1266,14 +1328,18 @@ class Spin2CouplingLayer(AbstractBijection):
 
     net: CoeffNet
     bend: bool = eqx.field(static=True)
+    mono: bool = eqx.field(static=True)
 
-    def __init__(self, key, nn_width, nn_depth, activation, bend=False):
+    def __init__(self, key, nn_width, nn_depth, activation, bend=False, mono=False):
         # ONLY ONE LAYER IN THE STACK MAY BEND -- see the class docstring.
         # Bending adds log1p(q) as a fourth conditioner input; without it this
         # is the plain spin-0-conditioned scale the layer has always been.
+        # `mono` (bend only): the net reads spin-0 alone and outputs h_a and the
+        # weights of a monotone tanh net in log1p(q) (see _MONO_J).
         self.bend = bool(bend)
-        self.net = CoeffNet(key, 4 if bend else 3, 1, nn_width, nn_depth,
-                            activation)
+        self.mono = bool(mono) and self.bend
+        self.net = CoeffNet(key, 3 if (self.mono or not bend) else 4,
+                            2 + 3 * _MONO_J if self.mono else 1, nn_width, nn_depth, activation)
 
     @property
     def shape(self):
@@ -1283,8 +1349,29 @@ class Spin2CouplingLayer(AbstractBijection):
     def cond_shape(self):
         return None
 
+    def _mono_coeffs(self, x):
+        """(h_a, c, alpha, w, beta) of the `mono` bend: one net call on the spin-0 slots."""
+        out = self.net(x[:3])
+        J = _MONO_J
+        return (_bounded_log_scale(out[0], 1e-4, 1e4) * 0.5,
+                _MONO_C * jax.nn.sigmoid(out[1] + _MONO_B0),
+                _MONO_A / J * jax.nn.sigmoid(out[2:2 + J] + _MONO_B0),
+                _MONO_W * jax.nn.sigmoid(out[2 + J:2 + 2 * J]),
+                out[2 + 2 * J:2 + 3 * J])
+
+    @staticmethod
+    def _mono_h(coeffs, q):
+        """(h, dh/dq) of the `mono` bend at |e|^2 = q, closed form."""
+        h_a, c, alpha, w, beta = coeffs
+        u = jnp.log1p(q) - _W0
+        t = jnp.tanh(w * u + beta)
+        return (h_a - c * u + jnp.sum(alpha * t),
+                (jnp.sum(alpha * w * (1.0 - t * t)) - c) / (1.0 + q))
+
     def _h(self, x, q):
         """log s, the log stretch, from the spin-0 slots and (if bending) q."""
+        if self.mono:
+            return self._mono_h(self._mono_coeffs(x), q)[0]
         u = x[:3] if not self.bend else jnp.concatenate(
             [x[:3], (jnp.log1p(q) - _W0)[None]])
         # (1e-4, 1e4) on the SQUARED stretch, i.e. s in (0.01, 100).  Wider
@@ -1299,6 +1386,9 @@ class Spin2CouplingLayer(AbstractBijection):
         if not self.bend:
             h = self._h(x, q)
             return jnp.exp(h), 2.0 * h
+        if self.mono:
+            h, dh = self._mono_h(self._mono_coeffs(x), q)
+            return jnp.exp(h), 2.0 * h + jnp.log1p(2.0 * q * dh)
         h, dh = jax.value_and_grad(lambda t: self._h(x, t))(q)
         return jnp.exp(h), 2.0 * h + jnp.log1p(2.0 * q * dh)
 
@@ -1317,12 +1407,15 @@ class Spin2CouplingLayer(AbstractBijection):
         # increasing wherever the map is valid, so this cannot fail to bracket.
         # 48 halvings of a 32-decade bracket is far below float32 resolution.
         logw = jnp.log(jnp.maximum(w, _Q_EPS))
+        # `mono`: the net is evaluated once, outside the loop; each halving is then closed form.
+        h_of = ((lambda q, c=self._mono_coeffs(y): self._mono_h(c, q)[0]) if self.mono
+                else (lambda q: self._h(y, q)))
 
         def step(bounds, _):
             lo, hi = bounds
             mid = 0.5 * (lo + hi)
             q = jnp.exp(mid)
-            below = 2.0 * self._h(y, q) + mid < logw     # log T(q) < log w
+            below = 2.0 * h_of(q) + mid < logw     # log T(q) < log w
             return (jnp.where(below, mid, lo), jnp.where(below, hi, mid)), None
 
         (lo, hi), _ = jax.lax.scan(
@@ -1379,11 +1472,11 @@ class EquivariantAutoregressiveLayer(AbstractBijection):
     spin0: Spin0AutoregressiveLayer
     spin2: Spin2CouplingLayer
 
-    def __init__(self, key, nn_width, nn_depth, activation, bend=False):
+    def __init__(self, key, nn_width, nn_depth, activation, bend=False, mono=False):
         k0, k2 = jr.split(key)
         self.spin0 = Spin0AutoregressiveLayer(k0, nn_width, nn_depth, activation)
         self.spin2 = Spin2CouplingLayer(k2, nn_width, nn_depth, activation,
-                                        bend=bend)
+                                        bend=bend, mono=mono)
 
     @property
     def shape(self):
@@ -1845,6 +1938,22 @@ def _bound_coeff_input(x):
     return jnp.clip(x, -_SIGMAX_COEFF_INPUT_CLIP, _SIGMAX_COEFF_INPUT_CLIP)
 
 
+#: `scale_inv` centroid layers (2026-11-05, RESULTS 5.21): the invariant nu_n = log_scale_n - nu_k x0
+#: (= ln det(Sigma_X)^1/2 - 2 ln Mf + const) is clipped to [NU_LO, NU_HI] before use -- bdg2w data span
+#: [-15.7, +4.3] (brightest template at Sigma_X x 1/4 .. faintest at x 2.25), so the clip only touches far
+#: off-support points.  The prefactor exp(nu) is then <= e^5 (an x0 clip alone allowed e^26 there and folded
+#: `_solve_x0`'s flux inverse), and every coefficient is constant beyond it (bisection bracket argument intact).
+#: Nets see (nu - NU_MID) / NU_HALF, O(1) over the data.
+_NU_LO, _NU_HI = -16.0, 5.0
+_NU_MID, _NU_HALF = 0.5 * (_NU_LO + _NU_HI), 0.5 * (_NU_HI - _NU_LO)
+
+
+def _nu_inputs(log_scale_n, x0, nu_k):
+    """(net input, prefactor) of a `scale_inv` layer: ((nu_b - NU_MID)/NU_HALF, exp(nu_b)), nu_b the clipped nu_n."""
+    nu = jnp.clip(log_scale_n - nu_k * x0, _NU_LO, _NU_HI)
+    return (nu - _NU_MID) / _NU_HALF, jnp.exp(nu)
+
+
 def _ell_gal_invariants(x3, x4, e1, e2):
     """Two `net_dipquad` invariants built from the galaxy's own ellipticity
     `(x3,x4)`: its magnitude and its alignment with the PSF's `(e1,e2)`.
@@ -2042,6 +2151,50 @@ class SigmaXBlockLayer(AbstractBijection):
     # outside the g-autodiff (`bias.split_centroid`) while the shear response
     # moves to `CentroidShearAdapter` instead.
     g_blind: bool = eqx.field(static=True, default=False)
+    # `scale_inv` (2026-11-05, RESULTS 5.21): the exact scaling symmetry of centroid marginalisation,
+    # (I, Sigma_X) -> (c I, c^2 Sigma_X) => G(c M; c^2 Sigma_X) = c G(M; Sigma_X), built in.  Every coefficient
+    # then depends on the galaxy's flux and Sigma_X only through the invariant
+    #   nu_n = log_scale_n - nu_k * x0  =  ln det(Sigma_X)^(1/2) - 2 ln Mf  (+ const),
+    # nu_k = 2 ln10 chart.std[0] (chart slot 0 = standardised log10 Mf; resynced by `bulk.sync_chart_constants`),
+    # with prefactor exp(nu_n) in place of T_n and no separate x0 input.  Static flag + None leaf when off, so old
+    # checkpoints load unchanged.  `_cin` is the one place this enters.
+    scale_inv: bool = eqx.field(static=True, default=False)
+    _nu_k: jax.Array = eqx.field(default=None)
+    # `size_offset` (2026-11-09, FINAL_VALIDATION_RESULTS.md "Structural cause"): an ADDITIVE shift of the size slot,
+    # y1 = kappa x1 + size_loc (kappa - 1) + s1(x0, Sigma_X).  Without it the size map is a pure scaling about the fixed
+    # pivot -size_loc, so the copy-mean shift is forced to be prop. to (x1 + size_loc); the true recentring shift is ~flat
+    # in size, and the mx4 layers captured 0.60 of it for the largest galaxies, 1.05 for the smallest.  s1 reads x0 and
+    # Sigma_X only (like kappa and `_mc_shift`), so the inverse stays a subtraction and the log-det is unchanged.  None
+    # leaf when off: old checkpoints load unchanged.
+    net_size_add: CoeffNet = eqx.field(default=None)
+    # `mc_size` (2026-11-09, FINAL_VALIDATION_RESULTS.md "What is left in the corner"): the concentration slot's shift
+    # gains a SIZE input, y2 = x2 + mc(x0, Sigma_X) + mc2(x0, x1, Sigma_X).  `_mc_shift` alone reads flux and Sigma_X only,
+    # so it cannot follow the recentring's concentration shift across size (faint large galaxies: z2 +0.006 off).  x1 is
+    # recovered before x2 in `_inverse_at`, so the inverse stays a subtraction and the log-det is unchanged.  None when off.
+    net_mc_add: CoeffNet = eqx.field(default=None)
+    # `spin0_tri` (2026-11-09, FINAL_VALIDATION_RESULTS.md "shared spin-0 structure"): the three spin-0 shifts share
+    # one structure -- the recentring shifts flux, size and concentration by the same mechanism (the centroid offset's
+    # covariance acting on each moment's curvature), so each should see flux, size, concentration, |e| and Sigma_X.  A
+    # TRIANGULAR order keeps both directions cheap: forward y34 (inputs) -> y2 = ... + t2(x0, x1, |y34|) ->
+    # y1 = ... + t1(x0, y2, |y34|) -> y0 = x0 + s0(x0, ...) + t0(x0, y1, y2, |y34|); inverse x0 by the existing
+    # bisection (y1, y2, y34 known), then x1, x2 by subtraction, then the ellipticity Picard.  The Jacobian is a
+    # product of one-slot updates, so log|det| = log|1 + ds0/dx0| (at fixed outputs) + log kappa + log|det B|, as before.
+    # Each net reads [flux, two spin-0 features, log1p|y34|^2, Sigma_X scale, Sigma_X ellipticity].  None when off.
+    net_t0: CoeffNet = eqx.field(default=None)
+    net_t1: CoeffNet = eqx.field(default=None)
+    net_t2: CoeffNet = eqx.field(default=None)
+    # spin0_tri == 2 (2026-11-09): the same nets WITHOUT the output-|e| input.  With it (== 1) the shifts opened a shear
+    # response channel the g = 0 copy-mean regression barely constrains (wrong implicit response at low Sigma_X, Sigma_X
+    # scan failure, FINAL_VALIDATION_RESULTS.md).  Static, so == 1 checkpoints load unchanged.
+    _tri_noe: bool = eqx.field(static=True, default=False)
+    # `vel` (2026-11-09, FINAL_VALIDATION_RESULTS.md "analytic response cancellation"): a frozen snapshot of the chain's
+    # ShearResponse (re-pointed by `bulk.sync_chart_constants`, kept out of every trainable filter).  When set the layer
+    # adds w = B(x) g, B = (I - J_F(x)) v(F(x)), v the shear stage's template velocity at the layer's output.  At fixed
+    # latent the copy mean then moves with its template's own velocity -- the g-blind map's implicit response J_F^-1 v
+    # (an e-shrink that answered the copy-mean PLACEMENT, not the copies' shear response) cancels exactly -- and the
+    # adapter carries only the physical centroid response.  Linear in g with g-blind coefficients (`cancel_B`), so
+    # `bias.py` can still hoist the layer out of the g-autodiff.  None when off: old checkpoints load unchanged.
+    vel: AbstractBijection = eqx.field(default=None)
 
     def __init__(
         self,
@@ -2058,9 +2211,22 @@ class SigmaXBlockLayer(AbstractBijection):
         D_max=5.0,
         h_max=0.5,
         g_blind=False,
+        scale_inv=False,
+        nu_k=1.0,
+        size_offset=False,
+        mc_size=False,
+        spin0_tri=False,
+        vel=None,
     ):
         self._cond_dim = full_cond_dim
         self.g_blind = bool(g_blind)
+        assert vel is None or self.g_blind, "vel (the response cancellation) needs g_blind"
+        self.vel = vel
+        # net_K (the non-g_blind centroid shear response) still reads x0 directly, so only g_blind layers can claim it
+        assert not scale_inv or self.g_blind, "scale_inv needs g_blind (net_K is not scale-invariant)"
+        self.scale_inv = bool(scale_inv)
+        if self.scale_inv:
+            self._nu_k = non_trainable(jnp.asarray(nu_k, dtype=jnp.float32))
         self._log_scale_mean = float(log_scale_mean)
         self._e_mag_sq_scale = float(e_max**2)
         self._size_loc = non_trainable(jnp.asarray(size_loc, dtype=jnp.float32))
@@ -2109,6 +2275,15 @@ class SigmaXBlockLayer(AbstractBijection):
         # dev/fit_centroid_K.py), not at 0: a fresh layer is already sane.
         self.net_K = eqx.tree_at(lambda n: n.layers[-1].bias, self.net_K,
                                  jnp.zeros(9).at[0].set(0.6))
+        self.net_size_add = (_zero_last_layer(CoeffNet(jr.fold_in(key, 11), 3, 1, nn_width, nn_depth, activation))
+                             if size_offset else None)
+        self.net_mc_add = (_zero_last_layer(CoeffNet(jr.fold_in(key, 12), 4, 1, nn_width, nn_depth, activation))
+                           if mc_size else None)
+        self._tri_noe = int(spin0_tri) == 2
+        n_in = 5 if self._tri_noe else 6
+        tri = [(_zero_last_layer(CoeffNet(jr.fold_in(key, 13 + i), n_in, 1, nn_width, nn_depth, activation))
+                if spin0_tri else None) for i in range(3)]
+        self.net_t0, self.net_t1, self.net_t2 = tri
 
     @property
     def shape(self):
@@ -2145,6 +2320,17 @@ class SigmaXBlockLayer(AbstractBijection):
         e_mag_sq_n = e_mag_sq / (self._e_mag_sq_scale + 1e-8)
         T_n = jnp.exp(log_scale_n)  # analytic C_X scaling factored out, as in SigmaXCouplingLayer
         return log_scale_n, e1, e2, e_mag_sq, e_mag_sq_n, T_n
+
+    def _cin(self, x0, log_scale_n, T_n):
+        """(flux input, Sigma_X scale input, prefactor) for every coefficient net.  Off: (x0 clipped, log_scale_n,
+        T_n), the old inputs exactly.  `scale_inv`: (0, scaled nu, exp(nu)), nu clipped to [_NU_LO, _NU_HI] (see
+        `_nu_inputs`): every coefficient is a function of nu alone, so the symmetry is exact inside the clip, and
+        constant outside it, so `_solve_x0`'s bracket argument holds."""
+        xb = _bound_coeff_input(x0)
+        if not self.scale_inv:
+            return xb, log_scale_n, T_n
+        nu_in, T = _nu_inputs(log_scale_n, x0, unwrap(self._nu_k))
+        return 0.0 * xb, nu_in, T
 
     def _A(self, x, g):
         """Centroid shear response X(g) = A X, to 2nd order in g, from the
@@ -2185,7 +2371,8 @@ class SigmaXBlockLayer(AbstractBijection):
     def _h(self, x0, x1, x2, x3, x4, log_scale_n, e_mag_sq_n, T_n):
         """Isotropic own-ellipticity rescaling h (see `net_eown`): bounded like
         D, and O(T) like every other C_X response, so h -> 0 as Sigma_X -> 0."""
-        h_in = jnp.array([_bound_coeff_input(x0), _bound_coeff_input(x1), _bound_coeff_input(x2),
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
+        h_in = jnp.array([xb, _bound_coeff_input(x1), _bound_coeff_input(x2),
                           jnp.log1p(x3 * x3 + x4 * x4), log_scale_n, e_mag_sq_n])
         return self._h_max * jnn.tanh(T_n * self.net_eown(h_in)[0] / self._h_max)
 
@@ -2249,8 +2436,10 @@ class SigmaXBlockLayer(AbstractBijection):
         (``z3=M1/Mr``, ``z4=M2/Mr`` -- see the class docstring), not
         ``(x2,x3)``.
         """
+        ls_raw, tn_raw = log_scale_n, T_n            # _h re-derives its own inputs from the raw ones
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
         g_s = self._g_s_max * jnn.tanh(
-            T_n * self.net_size(jnp.array([_bound_coeff_input(x0), log_scale_n, e_mag_sq_n]))[0]
+            T_n * self.net_size(jnp.array([xb, log_scale_n, e_mag_sq_n]))[0]
         )
         kappa = jnp.exp(g_s)
         # See `_ell_gal_invariants` for what these are and why the saturating
@@ -2258,9 +2447,9 @@ class SigmaXBlockLayer(AbstractBijection):
         # `_e_mag_sq_scale` -- wrong scale for a galaxy ellipticity, and it
         # regressed the response-ratio check.
         e_gal_mag_sq_n, e_gal_dot_psf_n = _ell_gal_invariants(x3, x4, e1, e2)
-        d_in = jnp.array([_bound_coeff_input(x0), _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
+        d_in = jnp.array([xb, _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
                            _bound_coeff_input(x2)])
-        q_in = jnp.array([_bound_coeff_input(x0), _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
+        q_in = jnp.array([xb, _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
                            e_gal_mag_sq_n, e_gal_dot_psf_n, _bound_coeff_input(x2)])
         D_raw = self.net_dip(d_in)[0]
         c_raw = self.net_quad(q_in)[0]
@@ -2269,10 +2458,10 @@ class SigmaXBlockLayer(AbstractBijection):
         proj = e1 * x3 + e2 * x4          # Re[E * conj(X)], real, rotation-invariant
         m3 = x3 + D * e1 + c * proj * e1
         m4 = x4 + D * e2 + c * proj * e2
-        s = (1.0 + self._h(x0, x1, x2, x3, x4, log_scale_n, e_mag_sq_n, T_n)) / kappa
+        s = (1.0 + self._h(x0, x1, x2, x3, x4, ls_raw, e_mag_sq_n, tn_raw)) / kappa
         return m3 * s, m4 * s, kappa, D, c
 
-    def _s0(self, x0, y3, y4, log_scale_n, e_mag_sq_n, T_n):
+    def _s0(self, x0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1=0.0, y2=0.0):
         """Flux shift: base (C_X + the galaxy's OWN flux `x0`, unlike
         SigmaXCouplingLayer -- see the class docstring's "5-D EXTENSION"
         note and `net_flux`'s FIX ONE) + a bounded correction reading the
@@ -2283,11 +2472,15 @@ class SigmaXBlockLayer(AbstractBijection):
         so `inverse_and_log_det` can no longer recover `x0` by a plain
         subtraction -- see :meth:`_solve_x0`, which this class's own inverse
         now calls instead."""
+        log_scale_n_raw, T_n_raw = log_scale_n, T_n
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
         s0_base = T_n * self.net_flux(
-            jnp.array([_bound_coeff_input(x0), log_scale_n, e_mag_sq_n]))[0]
+            jnp.array([xb, log_scale_n, e_mag_sq_n]))[0]
         L = jnp.log1p(y3 * y3 + y4 * y4)
         s0_owne = self._s0_e_max * jnn.tanh(T_n * self.net_flux_e(jnp.array([L]))[0])
-        return s0_base + s0_owne
+        # `spin0_tri`: the flux shift also reads the OUTPUT size and concentration (known before the x0 bisection);
+        # `_tri` takes the RAW (x0, log_scale_n, T_n) and applies `_cin` itself
+        return s0_base + s0_owne + self._tri(self.net_t0, x0, y1, y2, L, log_scale_n_raw, e_mag_sq_n, T_n_raw)
 
     #: Bisection bracket for :meth:`_solve_x0`, in ABSOLUTE `x0` (z-space)
     #: units -- NOT an offset from `y0`.  `s0`'s magnitude is driven by
@@ -2314,7 +2507,7 @@ class SigmaXBlockLayer(AbstractBijection):
     #: chatter the way `Spin2CouplingLayer`'s `log1p` guard is.
     _S0_BISECT_STEPS = 60
 
-    def _solve_x0(self, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n):
+    def _solve_x0(self, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1=0.0, y2=0.0):
         """Invert ``y0 = x0 + s0(x0, y3, y4, ...)`` for `x0` by bisection.
 
         `s0` now reads the galaxy's own flux (FIX ONE, see the class
@@ -2347,12 +2540,12 @@ class SigmaXBlockLayer(AbstractBijection):
         """
         params, static = eqx.partition(self, eqx.is_inexact_array)
         return _solve_x0_ift(static, params, y0, y3, y4, log_scale_n,
-                              e_mag_sq_n, T_n)
+                              e_mag_sq_n, T_n, y1 + 0.0 * y0, y2 + 0.0 * y0)
 
-    def _solve_x0_bisect(self, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n):
+    def _solve_x0_bisect(self, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1=0.0, y2=0.0):
         """Numeric root only, no gradient guarantees -- see `_solve_x0_ift`."""
         def f(x0):
-            return x0 + self._s0(x0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+            return x0 + self._s0(x0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
 
         def step(bounds, _):
             lo, hi = bounds
@@ -2366,13 +2559,37 @@ class SigmaXBlockLayer(AbstractBijection):
                                    length=self._S0_BISECT_STEPS)
         return 0.5 * (lo + hi)
 
+    def _tri(self, net, x0, a, b, L, log_scale_n, e_mag_sq_n, T_n):
+        """One `spin0_tri` shift: T_n net([flux, a, b, L, Sigma_X scale, Sigma_X ellipticity]); 0 when off."""
+        if net is None:
+            return 0.0
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
+        feats = [xb, _bound_coeff_input(a), _bound_coeff_input(b)] + ([] if self._tri_noe else [L]) + [log_scale_n, e_mag_sq_n]
+        return T_n * net(jnp.array(feats))[0]
+
+    def _size_add(self, x0, log_scale_n, e_mag_sq_n, T_n):
+        """The size slot's additive shift s1 (`size_offset`, see the field): flux + C_X only, like `_mc_shift`, so
+        the inverse is a subtraction.  0 when the layer has no `net_size_add`."""
+        if self.net_size_add is None:
+            return 0.0
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
+        return T_n * self.net_size_add(jnp.array([xb, log_scale_n, e_mag_sq_n]))[0]
+
+    def _mc_add(self, x0, x1, log_scale_n, e_mag_sq_n, T_n):
+        """The concentration slot's size-dependent extra shift (`mc_size`, see the field): 0 when off."""
+        if self.net_mc_add is None:
+            return 0.0
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
+        return T_n * self.net_mc_add(jnp.array([xb, _bound_coeff_input(x1), log_scale_n, e_mag_sq_n]))[0]
+
     def _mc_shift(self, x0, log_scale_n, e_mag_sq_n, T_n):
         """Mc/Mr's own additive shift (5-D extension, see the class
         docstring): flux + C_X only, deliberately NOT `x2`/`y2` (the slot it
         shifts) -- so the inverse below is a plain subtraction, not an
         implicit equation."""
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
         return T_n * self.net_mc(
-            jnp.array([_bound_coeff_input(x0), log_scale_n, e_mag_sq_n]))[0]
+            jnp.array([xb, log_scale_n, e_mag_sq_n]))[0]
 
     def _ell_step(self, x3, x4, x0, x1, x2, y3, y4, e1, e2, log_scale_n, e_mag_sq_n, T_n,
                   isotropic_init=False):
@@ -2393,8 +2610,10 @@ class SigmaXBlockLayer(AbstractBijection):
         `_solve_ell_ift_jvp`'s IFT (where its Jacobian/jvp AT the converged
         root is what actually gets differentiated -- see that function).
         """
+        ls_raw, tn_raw = log_scale_n, T_n            # _h re-derives its own inputs from the raw ones
+        xb, log_scale_n, T_n = self._cin(x0, log_scale_n, T_n)
         g_s = self._g_s_max * jnn.tanh(
-            T_n * self.net_size(jnp.array([_bound_coeff_input(x0), log_scale_n, e_mag_sq_n]))[0]
+            T_n * self.net_size(jnp.array([xb, log_scale_n, e_mag_sq_n]))[0]
         )
         kappa = jnp.exp(g_s)
         if isotropic_init:
@@ -2404,9 +2623,9 @@ class SigmaXBlockLayer(AbstractBijection):
             e_gal_dot_psf_n = 0.0 * x3
         else:
             e_gal_mag_sq_n, e_gal_dot_psf_n = _ell_gal_invariants(x3, x4, e1, e2)
-        d_in = jnp.array([_bound_coeff_input(x0), _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
+        d_in = jnp.array([xb, _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
                            _bound_coeff_input(x2)])
-        q_in = jnp.array([_bound_coeff_input(x0), _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
+        q_in = jnp.array([xb, _bound_coeff_input(x1), log_scale_n, e_mag_sq_n,
                            e_gal_mag_sq_n, e_gal_dot_psf_n, _bound_coeff_input(x2)])
         D_raw = self.net_dip(d_in)[0]
         c_raw = self.net_quad(q_in)[0]
@@ -2415,7 +2634,7 @@ class SigmaXBlockLayer(AbstractBijection):
         e_mag_sq = e1**2 + e2**2
         # (1 + h) read at the CURRENT guess (x3, x4): one more Picard-iterated
         # dependence, same as D, c reading the galaxy's own ellipticity.
-        kh = kappa / (1.0 + self._h(x0, x1, x2, x3, x4, log_scale_n, e_mag_sq_n, T_n))
+        kh = kappa / (1.0 + self._h(x0, x1, x2, x3, x4, ls_raw, e_mag_sq_n, tn_raw))
         r3 = kh * y3 - D * e1
         r4 = kh * y4 - D * e2
         # invert (r3,r4) = (I + c*outer(E,E)) @ (x3,x4) via Sherman-Morrison:
@@ -2484,12 +2703,33 @@ class SigmaXBlockLayer(AbstractBijection):
         y3, y4, kappa, _, _ = self._ellipticity(x0, x1, x2, x3, x4, e1, e2, log_scale_n, e_mag_sq_n, T_n)
         s0 = self._s0(x0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
         c1 = unwrap(self._size_loc)
+        L34 = jnp.log1p(y3 * y3 + y4 * y4)
+        y2 = (x2 + self._mc_shift(x0, log_scale_n, e_mag_sq_n, T_n) + self._mc_add(x0, x1, log_scale_n, e_mag_sq_n, T_n)
+              + self._tri(self.net_t2, x0, x1, 0.0, L34, log_scale_n, e_mag_sq_n, T_n))
+        y1 = (kappa * x1 + c1 * (kappa - 1.0) + self._size_add(x0, log_scale_n, e_mag_sq_n, T_n)
+              + self._tri(self.net_t1, x0, y2, 0.0, L34, log_scale_n, e_mag_sq_n, T_n))
+        if self.net_t0 is not None:   # the flux shift reads the output size/concentration (spin0_tri)
+            s0 = self._s0(x0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
         y0 = x0 + s0
-        y1 = kappa * x1 + c1 * (kappa - 1.0)
-        y2 = x2 + self._mc_shift(x0, log_scale_n, e_mag_sq_n, T_n)
         return jnp.stack([y0, y1, y2, y3, y4])
 
+    def cancel_B(self, x, condition):
+        """(5, 2) coefficient of g in the response cancellation at data point x: (I - J_F(x)) v(F(x)), with
+        v = -[dS/dz]^-1 dS/dg the frozen shear snapshot's template velocity at g = 0 (see the `vel` field)."""
+        c0 = condition.at[:2].set(0.0)
+        f = lambda xx: self._raw_transform(xx, c0)
+        y0, JF = f(x), jax.jacfwd(f)(x)
+        S = jax.tree.map(lambda a: jax.lax.stop_gradient(a) if eqx.is_array(a) else a, self.vel)
+        Jz = jax.jacfwd(lambda z: S.transform(z, c0))(y0)
+        Jg = jax.jacfwd(lambda g: S.transform(y0, c0.at[:2].set(g)))(jnp.zeros(2, y0.dtype))
+        return (jnp.eye(5, dtype=y0.dtype) - JF) @ (-jnp.linalg.solve(Jz, Jg))
+
+    def _fwd_cancel(self, x, condition):
+        return self._raw_transform(x, condition) + self.cancel_B(x, condition) @ condition[:2]
+
     def transform_and_log_det(self, x, condition=None):
+        if self.vel is not None:   # log-det by autodiff: the cancellation's B(x) g has no closed form
+            return self._fwd_cancel(x, condition), jnp.linalg.slogdet(jax.jacfwd(self._fwd_cancel)(x, condition))[1]
         y = self._raw_transform(x, condition)
         return y, self._fwd_log_det(x, condition)
 
@@ -2533,8 +2773,13 @@ class SigmaXBlockLayer(AbstractBijection):
             # d s0/d x0 at FIXED (y3, y4) -- y3, y4 are the values _ellipticity
             # just produced at x, treated as constants here (that is what
             # "fixed (y3, y4)" means in F2 above).
+            if self.net_t0 is None:
+                y1f = y2f = 0.0
+            else:   # spin0_tri: at FIXED output size/concentration too (the one-slot-update factorisation)
+                yf = self._raw_transform(x, condition)
+                y1f, y2f = yf[1], yf[2]
             ds0_dx0 = jax.grad(
-                lambda a: self._s0(a, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+                lambda a: self._s0(a, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1f, y2f)
             )(x0)
 
             def _ell34(v):
@@ -2550,7 +2795,21 @@ class SigmaXBlockLayer(AbstractBijection):
         _, log_det = jnp.linalg.slogdet(jac)
         return log_det
 
+    #: Picard passes for the cancellation's inverse F(x) + B(x) g = y: the error after k passes is O((g |dB/dx|)^k |B g|),
+    #: ~1e-6 |B g| at |g| = 0.02 after 3.
+    _CANCEL_STEPS = 3
+
     def inverse_and_log_det(self, y, condition=None):
+        x = self._inverse_x(y, condition)
+        if self.vel is None:
+            return x, -self._fwd_log_det(x, condition)
+        g = condition[:2]
+        for _ in range(self._CANCEL_STEPS):
+            x = self._inverse_x(y - self.cancel_B(x, condition) @ g, condition)
+        return x, -jnp.linalg.slogdet(jax.jacfwd(self._fwd_cancel)(x, condition))[1]
+
+    def _inverse_x(self, y, condition):
+        """x of the g-blind map alone (no cancellation term); `train_sigmax`'s g = 0 regression calls it directly."""
         # `_sigma_eff` depends on the unknown x, so invert at the raw kernel
         # first, then refine x a fixed number of times.  At g = 0 the kernel
         # is x-independent and the first pass is already exact.
@@ -2565,7 +2824,7 @@ class SigmaXBlockLayer(AbstractBijection):
             # recompute the identical `_inverse_at(y, CX)` -- skip them.
             for _ in range(4):
                 x = self._inverse_at(y, self._sigma_eff(x, condition))
-        return x, -self._fwd_log_det(x, condition)
+        return x
 
     def _inverse_at(self, y, CX):
         """Inverse of `_raw_transform` with the kernel held fixed at `CX`.
@@ -2580,28 +2839,32 @@ class SigmaXBlockLayer(AbstractBijection):
         # `s0` now reads the galaxy's OWN flux `x0` (FIX ONE, see the class
         # docstring / `_s0`), so `x0` can no longer be recovered by a plain
         # subtraction -- `_solve_x0` bisects `y0 = x0 + s0(x0, ...)` instead.
-        x0 = self._solve_x0(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+        x0 = self._solve_x0(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
+        L34 = jnp.log1p(y3 * y3 + y4 * y4)
 
+        xb, ls_c, tn_c = self._cin(x0, log_scale_n, T_n)   # local names: the calls below take the RAW inputs
         g_s = self._g_s_max * jnn.tanh(
-            T_n * self.net_size(jnp.array([_bound_coeff_input(x0), log_scale_n, e_mag_sq_n]))[0]
+            tn_c * self.net_size(jnp.array([xb, ls_c, e_mag_sq_n]))[0]
         )
         kappa = jnp.exp(g_s)
         c1 = unwrap(self._size_loc)
-        x1 = (y1 - c1 * (kappa - 1.0)) / kappa
+        x1 = (y1 - c1 * (kappa - 1.0) - self._size_add(x0, log_scale_n, e_mag_sq_n, T_n)
+              - self._tri(self.net_t1, x0, y2, 0.0, L34, log_scale_n, e_mag_sq_n, T_n)) / kappa
 
         # x0 is already recovered above, so this is a plain subtraction (no
         # circularity -- see `_mc_shift`'s docstring). Computed BEFORE
         # `_solve_ell` (not after, as before `net_dipquad` read `x2`) so it
         # can be passed in as one more (fixed, non-iterated) conditioning
         # value -- see `_ellipticity`'s docstring.
-        x2 = y2 - self._mc_shift(x0, log_scale_n, e_mag_sq_n, T_n)
+        x2 = (y2 - self._mc_shift(x0, log_scale_n, e_mag_sq_n, T_n) - self._mc_add(x0, x1, log_scale_n, e_mag_sq_n, T_n)
+              - self._tri(self.net_t2, x0, x1, 0.0, L34, log_scale_n, e_mag_sq_n, T_n))
         x3, x4 = self._solve_ell(x0, x1, x2, y3_ell, y4_ell, e1, e2, log_scale_n, e_mag_sq_n, T_n)
 
         return jnp.stack([x0, x1, x2, x3, x4])
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
-def _solve_x0_ift(static, params, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n):
+def _solve_x0_ift(static, params, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2):
     """`SigmaXBlockLayer._solve_x0`'s numeric root, `custom_jvp`-wrapped.
 
     `static` is the non-array half of an `eqx.partition` of the layer
@@ -2614,28 +2877,28 @@ def _solve_x0_ift(static, params, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n):
     `f(x0) = x0 + layer._s0(x0, ...) = y0`.
     """
     layer = eqx.combine(params, static)
-    return layer._solve_x0_bisect(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+    return layer._solve_x0_bisect(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
 
 
 @_solve_x0_ift.defjvp
 def _solve_x0_ift_jvp(static, primals, tangents):
-    params, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n = primals
-    params_dot, y0_dot, y3_dot, y4_dot, ls_dot, ems_dot, tn_dot = tangents
+    params, y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2 = primals
+    params_dot, y0_dot, y3_dot, y4_dot, ls_dot, ems_dot, tn_dot, y1_dot, y2_dot = tangents
     layer = eqx.combine(params, static)
-    x0 = layer._solve_x0_bisect(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+    x0 = layer._solve_x0_bisect(y0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
 
-    def f(params_, x0_, y3_, y4_, ls_, ems_, tn_):
+    def f(params_, x0_, y3_, y4_, ls_, ems_, tn_, y1_, y2_):
         layer_ = eqx.combine(params_, static)
-        return x0_ + layer_._s0(x0_, y3_, y4_, ls_, ems_, tn_)
+        return x0_ + layer_._s0(x0_, y3_, y4_, ls_, ems_, tn_, y1_, y2_)
 
     # f_x0 = d(x0 + s0)/dx0 at the root -- IFT's denominator.
-    f_x0 = jax.grad(f, argnums=1)(params, x0, y3, y4, log_scale_n, e_mag_sq_n, T_n)
+    f_x0 = jax.grad(f, argnums=1)(params, x0, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2)
     # f's total derivative w.r.t. everything EXCEPT x0 (held fixed at the
     # root), i.e. the -f_theta numerator via a single jvp.
     _, f_dot_rest = jax.jvp(
-        lambda p, a, b, c, d, e: f(p, x0, a, b, c, d, e),
-        (params, y3, y4, log_scale_n, e_mag_sq_n, T_n),
-        (params_dot, y3_dot, y4_dot, ls_dot, ems_dot, tn_dot))
+        lambda p, a, b, c, d, e, h, k: f(p, x0, a, b, c, d, e, h, k),
+        (params, y3, y4, log_scale_n, e_mag_sq_n, T_n, y1, y2),
+        (params_dot, y3_dot, y4_dot, ls_dot, ems_dot, tn_dot, y1_dot, y2_dot))
     x0_dot = (y0_dot - f_dot_rest) / f_x0
     return x0, x0_dot
 
@@ -2728,23 +2991,45 @@ class CentroidShearAdapter(AbstractBijection):
     below carries an explicit factor of `g` or `conj(g)`, so `w` is
     identically zero there REGARDLESS of the net's weights -- the layer is
     exactly the identity at g = 0 even away from init.
+
+    `order2=True` (2026-11-05, RESULTS 5.21) adds an independent SECOND-order
+    velocity from its own coefficient net `net2` (zero-init last layer), so
+    the chain's O(g^2) -- unsupervised before, and 30% off in R_s for
+    noisy-template flows -- can be supervised (`centroid.py --g-resp2-weight`,
+    first order stop-gradiented inside that term) without bending the first
+    order through composition.  37 coefficients, the complete parity-even,
+    rotation-equivariant quadratic-in-g set built from e, g and Sigma_X's E
+    (anisotropic Sigma_X included, user decision): spin-0 per slot |g|^2,
+    Re(g^2 e*^2), Re(g^2 e* E*), Re(g^2 E*^2) and Im(e E*) Im(.) of the last
+    three; spin-2 {e* g^2, E* g^2, e|g|^2, E|g|^2, e^3 g*^2, e^2 E g*^2,
+    e E^2 g*^2, E^3 g*^2} x {1, i Im(e E*)}.  Still identically zero at g = 0.
     """
 
     net: CoeffNet
+    net2: CoeffNet = None
     _log_scale_mean: float = eqx.field(static=True)
     _e_mag_sq_scale: float = eqx.field(static=True)
     # Frozen, resynced by `bulk.sync_chart_constants` -- same pattern and
     # same reason as `ShearResponse.e_scale` (models/shear.py): the chart's
     # spin-2 std this layer un-standardises z3, z4 by.
     e_scale: jax.Array = eqx.field(default=None)
+    # `scale_inv`: the same exact scaling symmetry as `SigmaXBlockLayer.scale_inv` (see there) -- the coefficient nets
+    # read nu_n = log_scale_n - nu_k z0 in place of (z0, log_scale_n), prefactor exp(nu_n).  None leaf when off.
+    scale_inv: bool = eqx.field(static=True, default=False)
+    _nu_k: jax.Array = eqx.field(default=None)
 
     def __init__(self, key, nn_width=32, nn_depth=2, activation=jnn.silu,
-                log_scale_mean=12.0, e_max=0.1, e_scale=1.0):
+                log_scale_mean=12.0, e_max=0.1, e_scale=1.0, order2=False, scale_inv=False, nu_k=1.0):
         # 8 inputs (see `_w`), 18 outputs (12 spin-0 + 6 spin-2 coefficients).
         self.net = _zero_last_layer(CoeffNet(key, 8, 18, nn_width, nn_depth, activation))
+        if order2:   # 37 second-order coefficients (21 spin-0 + 16 spin-2), see the class docstring
+            self.net2 = _zero_last_layer(CoeffNet(jr.fold_in(key, 2), 8, 37, nn_width, nn_depth, activation))
         self._log_scale_mean = float(log_scale_mean)
         self._e_mag_sq_scale = float(e_max**2)
         self.e_scale = non_trainable(jnp.asarray(e_scale))
+        self.scale_inv = bool(scale_inv)
+        if self.scale_inv:
+            self._nu_k = non_trainable(jnp.asarray(nu_k, dtype=jnp.float32))
 
     @property
     def shape(self):
@@ -2782,7 +3067,11 @@ class CentroidShearAdapter(AbstractBijection):
         e_scale_x = jnp.sqrt(self._e_mag_sq_scale + 1e-8)
         re_n = cross.real / e_scale_x
         im_sq_n = (cross.imag / e_scale_x) ** 2
-        u = jnp.array([_bound_coeff_input(z[0]), _bound_coeff_input(z[1]),
+        zb0 = _bound_coeff_input(z[0])
+        if self.scale_inv:   # flux and Sigma_X scale enter only as nu (see the field comment, `_nu_inputs`)
+            log_scale_n, T_n = _nu_inputs(log_scale_n, z[0], unwrap(self._nu_k))
+            zb0 = 0.0 * zb0
+        u = jnp.array([zb0, _bound_coeff_input(z[1]),
                        _bound_coeff_input(z[2]), jnp.log1p(e1 * e1 + e2 * e2),
                        log_scale_n, e_mag_sq_n, re_n, im_sq_n])
         c = T_n * self.net(u)
@@ -2800,6 +3089,16 @@ class CentroidShearAdapter(AbstractBijection):
         # Spin-2 (physical ellipticity velocity), complex, 6 real coefficients.
         w_e = (c[12] * g + c[13] * (e * jnp.conj(E)) * g + c[14] * (jnp.conj(e) * E) * g
               + c[15] * gc * e**2 + c[16] * gc * e * E + c[17] * gc * E**2)
+
+        if self.net2 is not None:   # second order, its own net (class docstring)
+            c2 = T_n * self.net2(u)
+            g2, gb, gc2 = g * g, (g * gc).real, gc * gc
+            ec, Ec = jnp.conj(e), jnp.conj(E)
+            zs = (g2 * ec * ec, g2 * ec * Ec, g2 * Ec * Ec)
+            s0 = [gb] + [x.real for x in zs] + [im_eE * x.imag for x in zs]          # 7 per slot
+            w_spin0 = [w_spin0[k] + sum(c2[7 * k + b] * s0[b] for b in range(7)) for k in range(3)]
+            s2 = (ec * g2, Ec * g2, e * gb, E * gb, e**3 * gc2, e**2 * E * gc2, e * E**2 * gc2, E**3 * gc2)
+            w_e = w_e + sum((c2[21 + b] + 1j * im_eE * c2[29 + b]) * s2[b] for b in range(8))
         # physical ellipticity velocity -> chart units, same as
         # `project_to_physics`'s `to_z`.
         J_spin2 = jax.jacfwd(

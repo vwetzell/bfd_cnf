@@ -8,20 +8,32 @@ cycled), plus common noise; the observed d<e1>/dg1 and d<M1>/dg1 under the run's
 is compared to the real arms'.  Both flows share draws and noise, so flow - flow is paired.
 Errors: bootstrap over 200 random row groups (real and synthetic separately).
 Usage: TRAIN_POP=bulgedisc_g2n_176k_des python dev/obs_response_pair.py FLOW [FLOW ...]
+Env (2026-10-23, desv/m10): DATA dir, TGT target name with {a} for the arm, TD training-data FITS (instead of
+TRAIN_POP), DECONV template FITS whose mean cov is subtracted from C_M for the synthetic noise (noisy-template flows,
+as bias.py --deconvolve-templates; the template-noise shear response G is not included).
 """
+import os
 import sys
 sys.path.insert(0, ".")
 sys.path.insert(0, "dev")
 import equinox as eqx, fitsio, jax, jax.numpy as jnp, jax.random as jr, numpy as np, bfd
 import bias as B
 from closed_loop import D, load_flow
+import bulk, shear
+D = os.environ.get("DATA", D)
+if "TD" in os.environ:
+    load_flow = lambda path: bulk.load_flow(path, np.asarray(shear.load(os.environ["TD"])[0])[:20000], shear=True, centroid=True)
 
 B.WINDOW_TAPER = (0.05, 150.0)
 G, NG, NREP, MULT, BATCH = 0.02, 200, 1000, 2, 65536
 WINS = {"Mf 2200-20k s 2.2-3.5": ((2.2, 3.5), (2200, 20000)), "Mf 3000-20k s 2.2-3.2": ((2.2, 3.2), (3000, 20000)),
         "  2200-3000": ((2.2, 3.5), (2200, 3000)), "  3000-4500": ((2.2, 3.5), (3000, 4500)),
         "  4500-8000": ((2.2, 3.5), (4500, 8000)), "  8000-20k": ((2.2, 3.5), (8000, 20000)),
+        "  20k-90k": ((2.2, 3.5), (20000, 90000)),
         "  s 3.2-3.5 (Mf 2200-20k)": ((3.2, 3.5), (2200, 20000)), "Mf 2200-90k s 2.2-3.5": ((2.2, 3.5), (2200, 90000))}
+if os.environ.get("BANDS"):   # 2026-10-25: Mr/Mf bands toward the point-source ceiling, Mf 2200-90k
+    _e = [2.2, 2.6, 3.0, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9]
+    WINS = {f"  s {lo}-{hi}": ((lo, hi), (2200, 90000)) for lo, hi in zip(_e[:-1], _e[1:])}
 
 
 def sums(mp, mm, grp):
@@ -43,7 +55,7 @@ def resp(gs, rep):
 
 
 if __name__ == "__main__":
-    cat = {a: fitsio.read(f"{D}/targets_bdg2_{a}_176k_des.fits", columns=["moments", "cov", "cov_odd", "badcenter"])
+    cat = {a: fitsio.read(f"{D}/" + os.environ.get("TGT", "targets_bdg2_{a}_176k_des").format(a=a) + ".fits", columns=["moments", "cov", "cov_odd", "badcenter"])
            for a in ("g1p02", "g1m02", "g0")}
     ok = ~np.any([cat[a]["badcenter"].astype(bool) for a in cat], axis=0)
     rp, rm = (np.asarray(cat[a]["moments"][ok], float) for a in ("g1p02", "g1m02"))
@@ -53,7 +65,12 @@ if __name__ == "__main__":
     # synthetic: real rows' noise properties (zero arm, as bias.py's sigma_x), cycled
     n = MULT * len(rp)
     row = np.flatnonzero(ok)[np.arange(n) % ok.sum()]
-    L = np.linalg.cholesky(np.asarray(bfd.MomentCovariance.bulkUnpack(np.asarray(cat["g0"]["cov"][row], float)), float))
+    C = np.asarray(bfd.MomentCovariance.bulkUnpack(np.asarray(cat["g0"]["cov"][row], float)), float)
+    if "DECONV" in os.environ:
+        ct = bfd.MomentCovariance.bulkUnpack(np.asarray(fitsio.read(os.environ["DECONV"], columns=["cov"])["cov"], float)).mean(0)
+        C = C - ct
+        print(f"synthetic noise C_M - <C_tmpl>, C_tmpl/C_M (Mf) {ct[0, 0] / C[0, 0, 0] / (1 + ct[0, 0] / C[0, 0, 0]):.4f}")
+    L = np.linalg.cholesky(C)
     noise = np.einsum("nij,nj->ni", L, rng.standard_normal((n, 5)))
     sx = jnp.asarray(np.asarray(cat["g0"]["cov_odd"][row], np.float32))
     grp = rng.integers(0, NG, n)

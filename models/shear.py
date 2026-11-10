@@ -102,7 +102,7 @@ from flowjax.bijections import AbstractBijection
 
 from paramax import non_trainable, unwrap
 
-from .bijections import (CoeffNet, POINT_SOURCE, concentration_phi,
+from .bijections import (CoeffNet, E_MAX, MC_CHART_PHI, POINT_SOURCE, concentration_phi,
                           spin2_bound, spin2_unbound)
 
 # Coefficients are bounded so the map stays a diffeomorphism for any g the
@@ -206,6 +206,9 @@ G_MAX = 0.02
 _Q_LOC, _Q_SCALE = 2.0, 2.0
 
 N_COEFFS = 14
+# The coefficients that enter only R (`project_to_physics`): s0[:, 1], s0[:, 2] (c2, c3 of each spin-0 slot) and mu, nu, rho.
+# The rest -- s0[:, 0], A, B -- set Q.  `ShearResponse(split_qr=True)` draws these from their own net (`_Coeffs.net_r`).
+R_COEFFS = jnp.array([False, True, True] * 3 + [False, False, True, True, True])
 
 # The chart's spin-0 Jacobian is applied ANALYTICALLY, so the network's spin-0
 # outputs are raw-moment response coefficients again.
@@ -272,8 +275,11 @@ def _chart_spin0_jac(z, loc, scale):
     r = scale[1] * z[1] + loc[1]
     d1 = r / scale[1]
 
-    # z2 = (Mc/Mr - Phi(r)/r - loc2)/scale2; see the comment block above.
     c = scale[2] * z[2] + loc[2]
+    if not MC_CHART_PHI:   # z0_2 = Mc Mf / Mr^2: d/dln(Mf, Mr, Mc) = c (1, -2, 1)
+        row2 = jnp.stack([c, -2.0 * c, c]) / scale[2]
+        return jnp.stack([jnp.stack([d0, zero, zero]), jnp.stack([-d1, d1, zero]), row2])
+    # legacy z2 = (Mc/Mr - Phi(r)/r - loc2)/scale2; see the comment block above.
     r_safe = jnp.clip(r, _CONC_R_EPS, None)
     g_r = concentration_phi(r_safe) / r_safe
     mc_over_mr = c + g_r
@@ -345,16 +351,55 @@ class _Coeffs(eqx.Module):
     net: CoeffNet
     u_mean: jax.Array
     u_white: jax.Array
+    # The training set's per-input range, or None (no clamp, and no pytree
+    # leaves -- None has no children -- so every checkpoint written before this
+    # existed still deserialises).  See `inputs`.
+    u_lo: jax.Array = None
+    u_hi: jax.Array = None
+    # `split_qr` (2026-11-04, RESULTS 5.21): a second net for the R-only coefficients (`R_COEFFS`), so the R target can be
+    # fit without touching anything that sets Q -- shear.py stops Q's gradient inside the R term.  None: one shared net
+    # (every earlier checkpoint).
+    net_r: CoeffNet = None
 
     def __init__(self, key, nn_width, nn_depth, activation,
-                 u_mean=None, u_white=None):
+                 u_mean=None, u_white=None, u_box=None, split_qr=False):
         self.net = CoeffNet(key, 4, N_COEFFS, nn_width, nn_depth, activation)
+        if split_qr:
+            self.net_r = CoeffNet(jr.fold_in(key, 1), 4, N_COEFFS, nn_width, nn_depth, activation)
         # Identity default keeps this a no-op for callers that do not supply
         # statistics (tests, ad-hoc layers); `bulk.build_flow` always does.
         self.u_mean = non_trainable(
             jnp.zeros(4) if u_mean is None else jnp.asarray(u_mean, jnp.float32))
         self.u_white = non_trainable(
             jnp.eye(4) if u_white is None else jnp.asarray(u_white, jnp.float32))
+        if u_box is not None:
+            self.u_lo, self.u_hi = (non_trainable(jnp.asarray(v, jnp.float32)) for v in u_box)
+
+    def inputs(self, f, a, b, q):
+        """The net's whitened input.  With `u_box`, each raw input is first
+        clamped to the training set's range, so the net is only ever EVALUATED
+        where it was trained: beyond the templates the fourteen coefficients are
+        flat, and every remaining dependence on the moments is the exact spin
+        algebra of `project_to_physics` (c e, A g + B e^2 g*, ...).
+
+        Why (2026-11-01, FINAL_VALIDATION_RESULTS.md 5.20, `spike_qrows.py`):
+        the J0 flows' per-target R spikes are kernel draws at |e| 0.82-0.92,
+        past every template (max 0.73-0.76).  There q = |w|^2, the atanh-
+        stretched chart radius, is 2-3.3x its training maximum, and three of
+        four same-recipe seeds extrapolate to spin-0 coefficients 20-40x the
+        fourth's (c1 286-731 against <= 19, under a 1e4 bound) and spin-2
+        |A|, |B| 5-12 against ~2.  Nothing in training constrains the net
+        there, at any size.  A hard clamp rather than a smooth saturation: the
+        box is the training set's own min/max, so no training point is ever
+        clamped (no gradient trap, `_Coeffs`'s docstring) and there is no
+        transition-width knob.  ponytail: the box is per input, so its corners
+        are a superset of the support; a support-shaped bound if that ever
+        matters.
+        """
+        u = jnp.stack([f, a, b, (q - _Q_LOC) / _Q_SCALE])
+        if self.u_lo is not None:
+            u = jnp.clip(u, unwrap(self.u_lo), unwrap(self.u_hi))
+        return unwrap(self.u_white) @ (u - unwrap(self.u_mean))
 
     def __call__(self, f, a, b, q):
         # WHITENED, not merely per-slot standardised.  Measured on the bulgedisc
@@ -371,9 +416,10 @@ class _Coeffs(eqx.Module):
         # The transform is the training set's own mean and inverse Cholesky
         # factor, held non-trainable: a data-determined constant of exactly the
         # same kind as `RawMomentStandardize`'s mean/std, not a hyperparameter.
-        u = jnp.stack([f, a, b, (q - _Q_LOC) / _Q_SCALE])
-        u = unwrap(self.u_white) @ (u - unwrap(self.u_mean))
+        u = self.inputs(f, a, b, q)
         x = self.net(u)
+        if self.net_r is not None:   # ponytail: net_r's Q outputs and net's R outputs are computed and dropped
+            x = jnp.where(R_COEFFS, self.net_r(u), x)
         # First 9 outputs are the spin-0 s0 matrix, last 5 are spin-2
         # (A, B, mu, nu, rho) -- see `_COEFF_MAX_SPIN0`'s docstring for why
         # they need different bounds.
@@ -409,10 +455,40 @@ def _edge_factor(z, chart_loc, chart_scale):
     return jnp.clip(1.0 - ratio / POINT_SOURCE, 0.0, 1.0)
 
 
-def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale):
+def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False):
     """
     Project 14 basis coefficients into the physical Q (5,2) and R (5,2,2) tensors,
     based on the shift defined in response().
+
+    `bound=True` (`ShearResponse.bound`, `--shear-bound 1`) reads slot 9 as the
+    RADIAL coefficient A~ and sets A = A~ (1 - |e|^2/E_MAX^2) - B |e|^2, so the
+    radial part of de/dg, A + B|e|^2 = A~ (1 - |e|^2/E_MAX^2), vanishes at the
+    chart's edge.  Physics: shear maps the edge of the ellipticity domain onto
+    itself (a line sheared is a line), so the transport must carry the model's
+    support |e| < E_MAX into itself -- the continuity-equation counterpart of
+    `_edge_factor` at the point-source ceiling.  It also makes the chart-unit
+    radial response exactly A~/(E_MAX e_scale): spin2_bound's radial stretch
+    1/(E_MAX (1 - |e|^2/E_MAX^2)) cancels against it, where before it grew
+    without bound (15-50x the physical value at the J0 spike draws).  The
+    tangential part, A - B|e|^2, stays free.  Measured: the one well-behaved
+    J0 seed (s7) learned radial ~2(1 - |e|^2) unprompted, the exact-ellipse
+    value.  ponytail: first order only; the O(g^2) radial condition at the edge
+    couples mu, nu, rho to (A - B E_MAX^2)^2 -- add it if R shows the same leak.
+
+    `edge0=2` (`--shear-edge0 2`, 2026-11-07, RESULTS 5.21): NO taper at all.  With --deconvolve-templates the flow is the
+    NOISY-template density, whose transport is the posterior-mean velocity E[u(Y) | X] (TEMPLATE_NOISE_DOUBLE_COUNT Lemma 2),
+    and that does not vanish at the ceiling: a noisy template at Mr/Mf 3.85-3.90 comes from noiseless galaxies at ~3.74 that
+    respond (faint: 26% of the mid-size e1 response there, 22-24% past the ceiling, where the clip forced exactly 0).  The
+    exact zero is a property of NOISELESS point sources only.
+
+    `edge0=1` (`ShearResponse.edge0`, `--shear-edge0 1`, 2026-11-06, RESULTS 5.21): `_edge_factor`'s `s` multiplies
+    only the e-INDEPENDENT terms -- the spin-2 A (its radial-bounded part when `bound`) and the spin-0 |g|^2 term c2.
+    Every other term is proportional to a power of e (spin-0 c1 Re(e* g) and c3 Re(e*^2 g^2), spin-2 B e e, mu e*,
+    nu e, rho e^3), and at the point-source ceiling e IS its pure-weight value 0, so those vanish there already; the
+    old outer `s` only forced their coefficients to true/s.  Measured on the trained A2s / J0 layers: |B| needs ~1/s,
+    sits pinned at _COEFF_MAX = 12 for 69% of templates at Mr/Mf 3.35-3.5 and 100% above 3.5, and the B e^2 part of
+    de1/dg1 came out 0.80 of the true slope at 3.35-3.5 (0.66 at 3.5-3.7) while the e = 0 response was exact
+    (dev/j0b_local/corner/edge_probe.py).  Default False: every existing checkpoint evaluates unchanged.
     """
     # Un-standardise z[3], z[4] to the un-standardised chart coordinate
     # (w1, w2) -- the spin-2 mean is always 0 (`RawMomentStandardize._effective`
@@ -442,6 +518,14 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale):
     # and ~95% of the estimator's per-draw cost (logs/profile_layers.log).
     s0, A, B, mu, nu, rho = (coeffs[:9].reshape(3, 3), coeffs[9], coeffs[10],
                              coeffs[11], coeffs[12], coeffs[13])
+    s = _edge_factor(z, chart_loc, chart_scale)
+    # edge0: the taper on the e-independent part of A only (see the docstring); otherwise one outer s on Q and R below.
+    sA = s if edge0 == 1 else 1.0
+    if bound:
+        r2 = e1 * e1 + e2 * e2
+        A = sA * A * (1.0 - r2 / E_MAX ** 2) - B * r2
+    else:
+        A = sA * A
     J0 = _chart_spin0_jac(z, chart_loc, chart_scale)
     # spin 0: p1 = Re(e* g), p2 = |g|^2, p3 = Re(e*^2 g^2)
     u, v = e1 * e1 - e2 * e2, 2.0 * e1 * e2
@@ -449,7 +533,7 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale):
     I2 = jnp.eye(2)
     H3 = 2.0 * jnp.array([[u, v], [v, -u]])
     Q0 = c1[:, None] * jnp.stack([e1, e2])[None, :]
-    R0 = 2.0 * c2[:, None, None] * I2 + c3[:, None, None] * H3
+    R0 = 2.0 * sA * c2[:, None, None] * I2 + c3[:, None, None] * H3
     # spin 2, complex: d/dg1, d/dg2 of c g -> (c, ic); of c g* -> (c, -ic);
     # d2 of c g^2 -> 2c[[1, i], [i, -1]]; c|g|^2 -> 2c I; c g*^2 -> 2c[[1, -i], [-i, -1]]
     lin_g, lin_gc = A, B * e * e
@@ -463,13 +547,14 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale):
     R = jnp.concatenate([R0, to_z(R2)], axis=0)                          # (5, 2, 2)
     # `s` does not depend on g, so scaling the g-independent Q, R by it is
     # exactly the same as scaling `shift_func` itself before differentiating.
-    s = _edge_factor(z, chart_loc, chart_scale)
+    if edge0:
+        return Q, R
     return s * Q, s * R
 
 
-def response(coeffs, z, g, e_scale, chart_loc, chart_scale):
+def response(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False):
     """The equivariant second-order response of `z` to `g`."""
-    Q, R = project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale)
+    Q, R = project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound, edge0)
     return z + Q @ g + 0.5 * jnp.einsum("ijk,j,k->i", R, g, g)
 
 
@@ -494,12 +579,19 @@ class ShearResponse(AbstractBijection):
     # and used the same way: `_chart_spin0_jac` needs them to recover u and v.
     chart_loc: jax.Array = eqx.field(default=None)
     chart_scale: jax.Array = eqx.field(default=None)
+    # Physics-bounded response (`u_box` given): `_Coeffs.inputs`' clamp and
+    # `project_to_physics`'s radial zero.  Static, so not a leaf.
+    bound: bool = eqx.field(static=True, default=False)
+    # `project_to_physics`'s edge0: 0 the outer point-source taper, 1 on the e-independent terms only, 2 none.  Static.
+    edge0: int = eqx.field(static=True, default=0)
 
     def __init__(self, key, nn_width=128, nn_depth=3, activation=jnn.silu,
                  cond_dim=2, e_scale=1.0, u_mean=None, u_white=None,
-                 chart_loc=None, chart_scale=None):
+                 chart_loc=None, chart_scale=None, u_box=None, split_qr=False, edge0=False):
         self.coeffs = _Coeffs(key, nn_width, nn_depth, activation,
-                              u_mean=u_mean, u_white=u_white)
+                              u_mean=u_mean, u_white=u_white, u_box=u_box, split_qr=split_qr)
+        self.bound = u_box is not None
+        self.edge0 = int(edge0)
         self.e_scale = non_trainable(jnp.asarray(e_scale))
         # Defaults match `RawMomentStandardize`'s own (mean 0, std 1), so an
         # ad-hoc layer stays consistent with an ad-hoc chart.
@@ -519,7 +611,7 @@ class ShearResponse(AbstractBijection):
         g = condition[:2]
         f, a, b, q, _ = _invariants(x)
         return response(self.coeffs(f, a, b, q), x, g, unwrap(self.e_scale),
-                        unwrap(self.chart_loc), unwrap(self.chart_scale))
+                        unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0)
 
     def response_tensors(self, x):
         """`(Q, R)` at `x`: `unshear`'s own first and second g-derivatives.
@@ -533,7 +625,7 @@ class ShearResponse(AbstractBijection):
         f, a, b, q, _ = _invariants(x)
         return project_to_physics(
             self.coeffs(f, a, b, q), x, jnp.zeros(2), unwrap(self.e_scale),
-            unwrap(self.chart_loc), unwrap(self.chart_scale))
+            unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0)
 
     def shear(self, y, condition):
         """Invert `unshear` in closed form, by inverting its g-series.
@@ -625,7 +717,8 @@ def dm_dg(layer, m, chart):
     """
     f = lambda g: chart.inverse(layer.shear(chart.transform(m), g))
     g0 = jnp.zeros(2)
-    first = jax.jacfwd(f)(g0).T                      # (2, 5)
-    H = jax.jacfwd(jax.jacfwd(f))(g0)                # (5, 2, 2)
+    # dm/dg is the primal of the outer jacfwd (has_aux), not a second pass of its own: same arithmetic, one pass
+    H, first = jax.jacfwd(lambda g: (lambda j: (j, j))(jax.jacfwd(f)(g)), has_aux=True)(g0)   # (5, 2, 2), (5, 2)
+    first = first.T                                  # (2, 5)
     second = jnp.stack([H[:, 0, 0], H[:, 0, 1], H[:, 1, 1]])
     return first, second

@@ -161,7 +161,7 @@ import jax.random as jr
 from flowjax.bijections import AbstractBijection
 from paramax import non_trainable, unwrap
 
-from .bijections import (concentration_phi, sas, sas_inv, sas_log_deriv,
+from .bijections import (concentration_phi, conc_slot, conc_slot_inv, sas, sas_inv, sas_log_deriv,
                           spin2_bound, spin2_unbound)
 
 # The tail's OUTPUT magnitude, in standardised-z units -- not a physics bound,
@@ -273,8 +273,7 @@ def raw_from_standard(z, mean, std, flux_sas=None):
     z2 = std[2] * z[2] + mean[2]
     Mf = jnp.power(10.0, z0 if flux_sas is None else sas_inv(z0, flux_sas))
     Mr = z1 * Mf
-    # z2 = Mc/Mr - Phi(z1)/z1  (matches RawMomentStandardize._inverse_transform)
-    Mc = (z2 + concentration_phi(z1) / z1) * Mr
+    Mc = conc_slot_inv(Mf, Mr, z2)   # matches RawMomentStandardize._inverse_transform
     w1, w2 = std[3] * z[3] + mean[3], std[4] * z[4] + mean[4]
     e1, e2 = spin2_unbound(w1, w2)
     M1, M2 = e1 * Mr, e2 * Mr
@@ -294,7 +293,7 @@ def standard_from_raw(m, mean, std, flux_sas=None):
     if flux_sas is not None:
         z0 = sas(z0, flux_sas)
     z1 = Mr / Mf
-    z2 = Mc / Mr - concentration_phi(z1) / z1
+    z2 = conc_slot(Mf, Mr, Mc)
     w1, w2 = spin2_bound(M1 / Mr, M2 / Mr)
     z = jnp.stack([z0, z1, z2, w1, w2])
     return (z - mean) / std

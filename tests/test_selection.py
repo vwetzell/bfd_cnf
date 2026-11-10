@@ -87,6 +87,36 @@ def test_tapered_window_prob_matches_brute_force():
         B.WINDOW_TAPER = None
 
 
+def test_window_inv():
+    """`--window-inv` (S = r0 + (r - r0)(D0/Mf)^p): p = 0 is the ordinary window exactly, and a tilted S window's
+    `window_prob` matches Monte Carlo of `window_mask`, hard and tapered, plain and J-tilted."""
+    import bias as B
+    cov = COV.copy()
+    cov[2, 0] = cov[0, 2] = 0.3 * SF * 10.0
+    rows = ROWS.copy()
+    rows[:, 2], rows[:, 3] = 0.2 * rows[:, 1], -0.1 * rows[:, 1]
+    n_mc, rng, L = 400_000, np.random.default_rng(2), np.linalg.cholesky(cov)
+    f = lambda jac, n=64: np.asarray(window_prob(jnp.asarray(rows), jnp.asarray(cov), SIZE, FLUX, nodes=n, jac=jac))
+    try:
+        for taper in (None, (0.05, 40.0)):
+            B.WINDOW_TAPER = taper
+            B.WINDOW_INV = None
+            ref = f("full", 256)   # --window-inv integrates on 256 nodes
+            B.WINDOW_INV = (1.7, 0.0, 1000.0)
+            assert np.allclose(f("full"), ref, rtol=0, atol=1e-12)
+            B.WINDOW_INV = (1.7, 1.5, 1000.0)
+            for jac in ("none", "full"):
+                p = f(jac)
+                for i, row in enumerate(rows):
+                    samp = row + rng.standard_normal((n_mc, 5)) @ L.T
+                    j = np.ones(n_mc) if jac == "none" else 0.25 * (samp[:, 1] ** 2 - samp[:, 2] ** 2 - samp[:, 3] ** 2)
+                    v = window_mask(samp, SIZE, FLUX) * j / j.mean()
+                    tol = 4 * v.std() / np.sqrt(n_mc) + 1e-3
+                    assert abs(p[i] - v.mean()) < tol, (taper, jac, i, row, p[i], v.mean(), tol)
+    finally:
+        B.WINDOW_TAPER, B.WINDOW_INV = None, None
+
+
 def test_window_prob_gradient():
     """Central finite differences of `window_prob` w.r.t. Mf and Mr against
     `jax.grad`, on rows where the gradient is not ~0 (deep inside/outside the
