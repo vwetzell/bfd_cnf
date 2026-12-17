@@ -3,7 +3,7 @@ the SAME estimator (K-comb of the per-galaxy PQR, mean selection terms, full90k 
 conditional selection likelihood, taper (0.05, 150), alpha from rows matched between fixeds7 and fixeds7g05, target error
 from a row bootstrap of the K-comb).  Flows are ROOT:TAG pairs (PQR at ROOT/runs/TAG/POP/desv_tnc15c_bw32_1m.npz).
 
-MODE=main (default)  FLOWS="root:tag ..."  [FLOW_SD=<per-flow sd of m1(g->0), for K = 1>]  [NOCEN=root:tag]  OUT=x.json
+MODE=main (default)  FLOWS="root:tag ..."  [FLOW_SD=<per-flow sd of m1(g->0), for K = 1>]  [NOCEN=root:tag]  OUT=x.json [NO_PSFY6=1: round pops only]
   m1(0.02), alpha, m1(g->0) +- budget (round: fixed fixeds4 fixeds7); psfy6 (varied) m1, c1, c2; S/N bins (sn1-3, if
   solved); per-flow values for the figure; the selection terms' contribution; PSF-e leakage (11 equal-population bins of
   PSF e1 / e2, psfy6 minus the same galaxies' fixed rows, WLS slope) -> OUT and OUT with .npz (also for NOCEN's flow).
@@ -30,10 +30,13 @@ MODE = os.environ.get("MODE", "main")
 OUT = os.environ.get("OUT", "ch3_numbers.json")
 parse = lambda s: [tuple(x.rsplit(":", 1)) for x in s.split()]
 BASE = ["fixed", "fixeds4", "fixeds7"]
+VARIED = ["psfy6", "psfy6s4", "psfy6s7"]   # same galaxies + noise as BASE, varied PSF/noise; the solved ones are averaged like BASE
 WIN = {"full90k": ((2.2, 3.5), (2200.0, 90000.0)), "sel20k": ((2.2, 3.5), (2200.0, 20000.0)),
        "cv6win": ((2.2, 3.2), (3000.0, 20000.0)), "half": ((2.2, 3.5), (2200.0, 90000.0)),
-       "sn1": ((2.2, 3.5), (2200.0, 4704.0)), "sn2": ((2.2, 3.5), (4704.0, 14111.0)), "sn3": ((2.2, 3.5), (14111.0, 90000.0))}
-SEEDS = {"full90k": range(16), "sel20k": [0], "cv6win": [0], "half": range(4), "sn1": range(4), "sn2": range(4), "sn3": range(4)}
+       "sn1": ((2.2, 3.5), (2200.0, 4704.0)), "sn2": ((2.2, 3.5), (4704.0, 14111.0)), "sn3": ((2.2, 3.5), (14111.0, 90000.0)),
+       "sn1s": ((2.2, 3.1), (2200.0, 4704.0)), "sn1l": ((3.1, 3.5), (2200.0, 4704.0))}   # 11-11: faint bin split at its median size
+SEEDS = {"full90k": range(16), "sel20k": [0], "cv6win": [0], "half": range(4), "sn1": range(4), "sn2": range(4), "sn3": range(4), "sn1s": range(4), "sn1l": range(4)}
+SNW = ("sn1", "sn2", "sn3", "sn1s", "sn1l")
 TAPER = {"half": (0.025, 75.0)}          # every other window: (0.05, 150)
 NBOOT, G2, G5 = 200, 0.02, 0.05
 ARMS = ("plus", "minus")
@@ -155,14 +158,14 @@ def main():
     flows = parse(os.environ["FLOWS"]); K = len(flows); lab = [t for _, t in flows]
     res, rows, cats = {"flows": lab, "K": K}, {}, {}
     check = []
-    pops = BASE + ["fixeds7g05"] + (["psfy6"] if has(flows[0], "psfy6", "full90k") else [])
+    pops = BASE + ["fixeds7g05"] + ([p for p in VARIED if has(flows[0], p, "full90k")] if not os.environ.get("NO_PSFY6") else [])
     for pop in pops:
         g = G5 if pop.endswith("g05") else G2
         B.G_AXIS = 0
         cat, own, common, per = load(flows, pop)
         rows[pop], cats[pop] = common, (cat, per)
         r = {"n_rows": int(len(common))}
-        for win in ["full90k", "sel20k", "cv6win"] + [w for w in ("sn1", "sn2", "sn3") if has(flows[0], pop, w)]:
+        for win in ["full90k", "sel20k", "cv6win"] + [w for w in SNW if has(flows[0], pop, w)]:
             mc, seedm = mseeds(flows, pop, win, cat, common, per, g)
             pf = {t: mseeds(flows, pop, win, cat, common, per, g, who=f) for f, t in zip(flows, lab)}
             r[win] = {"comb": mc.tolist(), "seed_m": seedm, "flows": {t: v[0].tolist() for t, v in pf.items()},
@@ -199,6 +202,19 @@ def main():
         alpha[key] = (float(np.mean(dm) / (G5 ** 2 - G2 ** 2)), float(np.std(bt[:, 1, 0] - bt[:, 0, 0]) / (G5 ** 2 - G2 ** 2)))
     res["alpha"] = alpha
     a, ea = alpha["comb"]
+    # 2026-11-11 (H2 of the step-back): alpha per S/N bin, K-comb, same matched rows, where fixeds7 AND fixeds7g05 have the
+    #   bin's solves (sn_af.sh: seeds 0-3).  ponytail: K-comb only; per-flow alpha_sn if the bins disagree with the global.
+    res["alpha_sn"] = {}
+    d2, d5 = (combine([restrict(rows[p], cats[p][1][f], rr) for f in flows]) for p in ("fixeds7", "fixeds7g05"))
+    w2 = restrict(rows["fixeds7"], {"w": cats["fixeds7"][1][flows[0]]["w"]}, rr)["w"]
+    for w in [w for w in SNW if w in res["fixeds7"] and w in res["fixeds7g05"]]:
+        s2, n2 = selmask(cats["fixeds7"][0], rr, w), nout(cats["fixeds7"][0], w)
+        s5, n5 = selmask(cats["fixeds7g05"][0], rr, w), nout(cats["fixeds7g05"][0], w)
+        tw = lambda p, s: mean_terms([terms(f, p, w, s)[0] for f in flows])
+        dm = [solve(d5, s5, n5, tw("fixeds7g05", s), G5)[0] - solve(d2, s2, n2, tw("fixeds7", s), G2)[0] for s in range(4)]
+        bt = boot([(d2, s2, n2, tw("fixeds7", 0), G2, w2), (d5, s5, n5, tw("fixeds7g05", 0), G5, w2)], len(rr), nboot=100)
+        res["alpha_sn"][w] = (float(np.mean(dm) / (G5 ** 2 - G2 ** 2)), float(np.std(bt[:, 1, 0] - bt[:, 0, 0]) / (G5 ** 2 - G2 ** 2)))
+        print(f"alpha {w}: {res['alpha_sn'][w][0]:.2f} +- {res['alpha_sn'][w][1]:.2f} (global {a:.2f})", flush=True)
 
     # round: m1(0.02), m1(g->0), budget (the pre-agreed convention)
     m02 = {t: float(np.mean([res[p]["full90k"]["flows"][t][0] for p in BASE])) for t in lab}
@@ -220,10 +236,14 @@ def main():
     # per-flow figure bars: the shared target noise (K-comb bootstrap) + that flow's selection-seed scatter
     res["round"]["flow_err"] = {t: float(np.sqrt(e_target ** 2 + (np.std([np.mean([res[p]["full90k"]["flows_seed_m"][t][s] for p in BASE])
                                                                            for s in range(16)], ddof=1) / 4) ** 2)) for t in lab}
+    # round c1, c2: mean over the round pops, like m1(0.02); bars = K-comb target bootstrap (as the varied row)
+    res["round"]["c"] = {t: [float(np.mean([res[p]["full90k"]["flows"][t][j] for p in BASE])) for j in (1, 2)] for t in lab}
+    res["round"]["c"]["comb"] = [float(np.mean([res[p]["full90k"]["comb"][j] for p in BASE])) for j in (1, 2)]
+    res["round"]["e_c"] = [float(np.sqrt(sum(res[p]["bootvar"][j] for p in BASE)) / len(BASE)) for j in (1, 2)]
 
     # S/N bins (round pops that have them), alpha g^2 removed with the global alpha
     sn = {}
-    for w in ("sn1", "sn2", "sn3"):
+    for w in SNW:
         ps = [p for p in BASE if w in res[p]]
         if ps:
             v = float(np.mean([res[p][w]["comb"][0] for p in ps])) - a * G2 ** 2
@@ -231,20 +251,26 @@ def main():
             cat, per = cats[ps[0]]
             bt = boot([(combine([per[f] for f in flows]), selmask(cat, rows[ps[0]], w), nout(cat, w),
                         mean_terms([terms(f, ps[0], w, 0)[0] for f in flows]), G2, per[flows[0]]["w"])], len(rows[ps[0]]), nboot=100)
-            sn[w] = {"m0": v, "err": float(np.sqrt(bt[:, 0, 0].var(ddof=1) / len(ps) + np.var(sb, ddof=1) / 4)), "pops": ps}
+            sn[w] = {"m0": v, "err": float(np.sqrt(bt[:, 0, 0].var(ddof=1) / len(ps) + np.var(sb, ddof=1) / 4)), "pops": ps,
+                     "e_flow": sn_eflow(res, w, ps, lab)}   # this bin's own flow scatter (6x the full window's in sn1)
+            if w in res["alpha_sn"]:   # H2: the bin's own alpha instead of the global one
+                sn[w]["m0_own_alpha"] = v + (a - res["alpha_sn"][w][0]) * G2 ** 2
+                sn[w]["e_own_alpha"] = res["alpha_sn"][w][1] * G2 ** 2
     res["snbins"] = sn
 
-    # varied PSF and noise (psfy6): m1(0.02), m1(g->0), c1, c2
-    if "psfy6" in res:
-        r = res["psfy6"]["full90k"]
-        bv = res["psfy6"]["bootvar"]
-        e_s = float(np.std(res["psfy6"]["full90k"]["seed_m"], ddof=1) / 4)
-        res["varied"] = {"m02": r["comb"][0], "m0": r["comb"][0] - a * G2 ** 2,
-                         "e_tot": float(np.sqrt(bv[0] + e_flow ** 2 + e_s ** 2 + e_alpha ** 2)),
-                         "c1": r["comb"][1], "c2": r["comb"][2], "e_c1": float(np.sqrt(bv[1])), "e_c2": float(np.sqrt(bv[2])),
-                         "flows": {t: {"m0": r["flows"][t][0] - alpha[t][0] * G2 ** 2, "c1": r["flows"][t][1], "c2": r["flows"][t][2]}
-                                   for t in lab}}
-        res["leakage"] = leakage(flows, rows, cats, "comb")
+    # varied PSF and noise: m1(0.02), m1(g->0), c1, c2, averaged over the solved VARIED sets exactly as the round row over BASE
+    VS = [p for p in VARIED if p in res]
+    if VS:
+        mean = lambda f: [float(np.mean([f(res[p]["full90k"])[j] for p in VS])) for j in range(3)]
+        cm = mean(lambda r: r["comb"])
+        ev = [float(np.sqrt(sum(res[p]["bootvar"][j] for p in VS)) / len(VS)) for j in range(3)]
+        e_s = float(np.std([np.mean([res[p]["full90k"]["seed_m"][s] for p in VS]) for s in range(16)], ddof=1) / 4)
+        fm = {t: mean(lambda r: r["flows"][t]) for t in lab}
+        res["varied"] = {"pops": VS, "m02": cm[0], "m0": cm[0] - a * G2 ** 2,
+                         "e_tot": float(np.sqrt(ev[0] ** 2 + e_flow ** 2 + e_s ** 2 + e_alpha ** 2)),
+                         "c1": cm[1], "c2": cm[2], "e_c1": ev[1], "e_c2": ev[2],
+                         "flows": {t: {"m0": fm[t][0] - alpha[t][0] * G2 ** 2, "c1": fm[t][1], "c2": fm[t][2]} for t in lab}}
+        res["leakage"] = leakage(flows, rows, cats, "comb")   # psfy6 (seed 3) vs fixed only
         if os.environ.get("NOCEN"):
             nc = parse(os.environ["NOCEN"])
             catn, ownn, commonn, pern = load(nc, "psfy6")
@@ -260,6 +286,11 @@ def main():
               f"leakage slopes c1/e1 {res['leakage']['slope'][0]:+.2e} +- {res['leakage']['slope_err'][0]:.1e}, "
               f"c2/e2 {res['leakage']['slope'][1]:+.2e} +- {res['leakage']['slope_err'][1]:.1e}")
     print(f"wrote {OUT}\nCH3 ANALYSIS DONE")
+
+
+def sn_eflow(res, w, ps, lab):
+    """per-flow m of S/N bin w (mean over pops ps) -> sd over flows / sqrt K (alpha g^2 is common to all, drops out)."""
+    return float(np.std([np.mean([res[p][w]["flows"][t][0] for p in ps]) for t in lab], ddof=1) / np.sqrt(len(lab)))
 
 
 def leakage(flows, rows, cats, who, ref=None, nbins=11):
@@ -320,6 +351,42 @@ def pair():
           f"{1e3 * res['delta_err']:.3f} e-3 (at 0.02)\nwrote {OUT}\nCH3 ANALYSIS DONE")
 
 
+def shift():
+    """MODE=shift FLOWS=... OUT=x.json: varied - round PSF on the SAME galaxy rows, per seed pair (fixed/psfy6, ...), K-comb.
+    Error = shared row bootstrap of the difference (+) per-flow scatter of the difference / sqrt K (+) selection-seed scatter;
+    averaged over the solved pairs like the round row.  alpha g^2 cancels in the difference."""
+    flows = parse(os.environ["FLOWS"]); K = len(flows)
+    B.G_AXIS = 0
+    out = {}
+    for rp, vp in zip(BASE, VARIED):
+        if not has(flows[0], vp, "full90k"):
+            continue
+        (cr, _, rr, pr), (cv, _, rv, pv) = load(flows, rp), load(flows, vp)
+        com = np.intersect1d(rr, rv)
+        dr = {f: restrict(rr, pr[f], com) for f in flows}; dv = {f: restrict(rv, pv[f], com) for f in flows}
+        sr, nr, sv, nv = selmask(cr, com, "full90k"), nout(cr, "full90k"), selmask(cv, com, "full90k"), nout(cv, "full90k")
+        tr = lambda p, s, fs: mean_terms([terms(f, p, "full90k", s)[0] for f in fs])
+        d = lambda fs, s: solve(combine([dv[f] for f in fs]), sv, nv, tr(vp, s, fs), G2) - solve(combine([dr[f] for f in fs]), sr, nr, tr(rp, s, fs), G2)
+        seeds = np.array([d(flows, s) for s in range(16)])                 # K-comb, per selection seed
+        perf = np.array([np.mean([d([f], s) for s in range(4)], 0) for f in flows])
+        bt = boot([(combine([dr[f] for f in flows]), sr, nr, tr(rp, 0, flows), G2, dr[flows[0]]["w"]),
+                   (combine([dv[f] for f in flows]), sv, nv, tr(vp, 0, flows), G2, dv[flows[0]]["w"])], len(com))
+        out[vp] = {"n_rows": int(len(com)), "delta": seeds.mean(0).tolist(), "e_rows": (bt[:, 1] - bt[:, 0]).std(0, ddof=1).tolist(),
+                   "e_flow": (perf.std(0, ddof=1) / np.sqrt(K)).tolist(), "e_sel": (seeds.std(0, ddof=1) / 4).tolist()}
+        print(f"{vp}-{rp}: " + "  ".join(f"{n} {1e3 * out[vp]['delta'][j]:+.3f} (rows {1e3 * out[vp]['e_rows'][j]:.3f}, flow "
+              f"{1e3 * out[vp]['e_flow'][j]:.3f}, sel {1e3 * out[vp]['e_sel'][j]:.3f})" for j, n in enumerate(("m", "c1", "c2"))), flush=True)
+    P = list(out); n = len(P)
+    mean = np.mean([out[p]["delta"] for p in P], 0)
+    er = np.sqrt(sum(np.square(out[p]["e_rows"]) for p in P)) / n
+    ef = np.mean([out[p]["e_flow"] for p in P], 0)   # ponytail: flow scatter is shared across sets, not averaged down
+    es = np.sqrt(sum(np.square(out[p]["e_sel"]) for p in P)) / n
+    out["comb"] = {"pops": P, "delta": mean.tolist(), "err": np.sqrt(er ** 2 + ef ** 2 + es ** 2).tolist(),
+                   "e_rows": er.tolist(), "e_flow": ef.tolist(), "e_sel": es.tolist()}
+    json.dump(out, open(OUT, "w"), indent=1)
+    print("comb varied - round x1e-3: " + "  ".join(f"{n} {1e3 * mean[j]:+.3f} +- {1e3 * out['comb']['err'][j]:.3f}"
+                                                    for j, n in enumerate(("m", "c1", "c2"))) + f"\nwrote {OUT}\nCH3 ANALYSIS DONE")
+
+
 def taper_check():
     flows = parse(os.environ["FLOWS"])
     B.G_AXIS = 0
@@ -343,4 +410,4 @@ def taper_check():
 
 
 if __name__ == "__main__":   # importable (dev/diag_residual.py)
-    {"main": main, "pair": pair, "taper": taper_check}[MODE]()
+    {"main": main, "pair": pair, "taper": taper_check, "shift": shift}[MODE]()

@@ -21,7 +21,8 @@ NT = int(sys.argv[1]) if len(sys.argv) > 1 else 20000
 D = "../bfd_cnf_imsims/data"
 TD = f"{D}/moments_bulgedisc_g2_bdg2w.fits"
 TG = f"{D}/targets_bdg2w_g0_1m_desv_fixed.fits"
-flow = bulk.load_flow("flows/mx4/centroid_n15c_bw32mx_bdg2w_s7.eqx", shear.load(TD)[0], key=jr.key(0), shear=True,
+import os  # 11-12: FLOW env (final recipe: flows/mx4af/centroid_n15c_bw32af_bdg2w_s7.eqx)
+flow = bulk.load_flow(os.environ.get("FLOW", "flows/mx4/centroid_n15c_bw32mx_bdg2w_s7.eqx"), shear.load(TD)[0], key=jr.key(0), shear=True,
                       centroid=True, flux_sas=None)
 t = fitsio.read(TG, columns=["moments", "cov_odd", "badcenter"])
 m = np.asarray(t["moments"], np.float64)

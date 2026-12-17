@@ -286,3 +286,36 @@ def test_jacobian_penalty_runs_on_a_mono_flow():
     for mb in (0, 1):
         f = bulk.build_flow(jr.key(0), m, mono_bend=mb)
         assert np.isfinite(float(bulk.bulk_jacobian_penalty(f, jnp.asarray(m[:64]))))
+
+
+# --- fold barrier for the free bend (2026-12-16) -----------------------------------------------------------------
+
+def _free_flow(scale):
+    import bulk
+    m = np.exp(np.random.default_rng(0).normal(size=(4000, 5)) * 0.1 + np.array([8.0, 7.0, 3.0, 3.0, 8.5]))
+    m[:, 2:4] = np.random.default_rng(1).normal(size=(4000, 2)) * 0.3 * m[:, 1:2]
+    f = bulk.build_flow(jr.key(0), m, mono_bend=0)
+    L = next(b for b in f.bijection.bijection.bijections if hasattr(b, "spin2") and b.spin2.bend)
+    f = eqx.tree_at(lambda t: next(b for b in t.bijection.bijection.bijections if hasattr(b, "spin2") and b.spin2.bend).spin2.net,
+                    f, jax.tree_util.tree_map(lambda a: a * scale if eqx.is_array(a) else a, L.spin2.net))
+    return f, jnp.asarray(m)
+
+
+def test_fold_penalty_zero_on_a_healthy_bend():
+    import bulk
+    f, m = _free_flow(1.0)
+    assert float(bulk.fold_penalty(f, jr.key(0), m[:512])) == 0.0
+
+
+def test_fold_penalty_removes_a_fold():
+    """An adversarial free bend that folds: the barrier is positive, and gradient steps on it alone clear the fold."""
+    import bulk, optax
+    f, m = _free_flow(8.0)
+    p0 = float(bulk.fold_penalty(f, jr.key(0), m[:1024]))
+    assert p0 > 0.0, "test did not induce a fold"
+    params, static = eqx.partition(f, eqx.is_inexact_array)
+    opt = optax.adam(1e-2); st = opt.init(params)
+    g = jax.jit(jax.grad(lambda p, k: bulk.fold_penalty(eqx.combine(p, static), k, m[:1024])))
+    for i in range(300):
+        u, st = opt.update(g(params, jr.key(i)), st, params); params = eqx.apply_updates(params, u)
+    assert float(bulk.fold_penalty(eqx.combine(params, static), jr.key(999), m[:1024])) < 1e-3 * p0

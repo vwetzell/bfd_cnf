@@ -341,7 +341,7 @@ def coeff_stats(t, mean=None, std=None):
 def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH,
                shear=False, centroid=False,
                flux_sas=None, adapter=False, shear_width=128, shear_depth=3,
-               sigmax_width=32, sigmax_depth=2, adapter_width=32, mono_bend=0, shear_bound=0, shear_split=0, shear_edge0=0,
+               sigmax_width=32, sigmax_depth=2, adapter_width=32, mono_bend=0, shear_bound=0, shear_split=0, shear_edge0=0, shear_kin=0,
                adapter_order2=0, scale_inv=0, size_offset=0, mc_size=0, spin0_tri=0, cancel=0):
     """Bulk flow standardised against `m_train`; conditioned on g and/or Sigma_X.
 
@@ -433,7 +433,7 @@ def build_flow(key, m_train, layers=LAYERS, nn_width=NN_WIDTH, nn_depth=NN_DEPTH
         # turned it up.
         e_scale=float(np.sqrt(0.5 * (t.std(0)[3] ** 2 + t.std(0)[4] ** 2))),
         u_mean=_u_stats[0], u_white=_u_stats[1],
-        u_box=_u_stats[2:] if shear_bound else None, split_qr=bool(shear_split), edge0=int(shear_edge0),
+        u_box=_u_stats[2:] if shear_bound else None, split_qr=bool(shear_split), edge0=int(shear_edge0), kinematic=bool(shear_kin),
         chart_loc=t.mean(0)[:3], chart_scale=t.std(0)[:3])
         if shear else None)
     # SigmaXBlockLayer (models/bijections.py) replaces CentroidMarginalize here:
@@ -700,6 +700,8 @@ NET_FLAGS = {"layers": "--bulk-layers", "nn_width": "--bulk-width", "nn_depth": 
              "shear_split": "--shear-split",   # 1: R-only shear coefficients from their own net (_Coeffs.net_r); a flag
              "shear_edge0": "--shear-edge0",   # point-source taper (models.shear.project_to_physics edge0): 0 all terms,
                                                # 1 the e-independent terms only (2026-11-06), 2 none (2026-11-07); a flag
+             "shear_kin": "--shear-kin",   # 1: kinematic spin-2 response, 2 rho (1-e^2) radial / 2 (rho + e^2 delta) tangential
+                                           # (models.shear.project_to_physics kinematic, 2026-12-16); a flag
              "adapter_order2": "--adapter-order2",   # 1: the adapter's own second-order net (CentroidShearAdapter.net2); a flag
              "scale_inv": "--sx-scale-inv",   # 1: centroid layers see flux and Sigma_X only via nu = ln|Sigma_X|^1/2 - 2 ln Mf
              "size_offset": "--sx-size-offset",   # 1: additive size shift in the Sigma_X layer (SigmaXBlockLayer.net_size_add)
@@ -930,10 +932,36 @@ def spin0_tail_penalty(model, key, n, u_max):
     return jnp.mean(jnp.sum(jnp.log(jnp.maximum(jnp.abs(y[:, :3]), u_max) / u_max), 1))
 
 
+def fold_penalty(model, key, m_batch, tau=0.2, e_spread=(0.5, 3.0)):
+    """mean relu(tau - (1 + 2 q dh/dq))^2 at the free bend (2026-12-16): the bend's fold barrier.
+
+    The free bend (mono_bend=0, s = exp(h(spin0, log1p q)), `Spin2CouplingLayer`) is a plain continuous stretch of |e|
+    that reads all the moments; it folds only where d log T / d log q = 1 + 2 q dh/dq <= 0, and it did, on 6 of 8 bulks
+    (FINAL_VALIDATION_RESULTS.md 5.10).  The capped tanh basis that replaced it (mono_bend=1) cannot fold but builds
+    each support edge as a staircase of capped units, the rings (dev/ring_units.py).  This keeps the free stretch and
+    only pushes back where it would come within `tau` of folding, so it is exactly zero on any map that stays clear
+    of the fold: it does not shape the bend anywhere else.  Evaluated at the training batch with |e| spread by a random
+    factor in `e_spread`, so the barrier also holds past the templates, where noisy targets' draws land (the 5.10
+    folds were on targets' own observed moments); spin-0 is untouched, and points are stop-gradient-ed."""
+    flow_layers = model.bijection.bijection.bijections
+    L = next(b for b in flow_layers if isinstance(b, EquivariantAutoregressiveLayer) and b.spin2.bend)
+    k = [i for i, b in enumerate(flow_layers) if b is L][0]
+    f = jr.uniform(key, (m_batch.shape[0], 1), minval=e_spread[0], maxval=e_spread[1])
+    x = jax.lax.stop_gradient(m_batch.at[:, 2:4].multiply(f))
+    def one(v):
+        for b in flow_layers[:k]:
+            v = b.transform(v)
+        v = L.spin0.transform(v)
+        q = v[3] ** 2 + v[4] ** 2
+        return 1.0 + 2.0 * q * jax.grad(lambda t: L.spin2._h(v, t))(q)
+    mono = jax.vmap(one)(x)
+    return jnp.mean(jnp.where(jnp.isfinite(mono), jax.nn.relu(tau - mono) ** 2, 0.0))
+
+
 def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
           ema=0.0, self_jac_weight=0.0, self_jac_samples=512, m_val=None,
           check_every=5000, tail_weight=0.0, tail_samples=1024, cut=None, cut_samples=4096,
-          cov_train=None, cov_val=None, spin0_tail_weight=0.0):
+          cov_train=None, cov_val=None, spin0_tail_weight=0.0, fold_weight=0.0):
     # The power-law flux gives log10(Mf) a long tail, so an outlier batch can blow
     # the NLL up mid-training and never recover -- clip, then decay the step size.
     # `m_val` given: train to convergence on it (`train_loop.fit`: constant LR,
@@ -1065,6 +1093,8 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
                     model, jr.fold_in(key, 1), tail_samples, e_lo, box, data[k0] if cut else data[idx[0]])
             if spin0_tail_weight:
                 loss = loss + spin0_tail_weight * spin0_tail_penalty(model, jr.fold_in(key, 4), tail_samples, u_max)
+            if fold_weight:
+                loss = loss + fold_weight * fold_penalty(model, jr.fold_in(key, 5), data[idx])
             return loss, nll
         (loss, nll), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
         updates, state = opt.update(grads, state, params)
@@ -1209,6 +1239,9 @@ def main():
     p.add_argument("--spin0-tail-weight", type=float, default=1.0,
                    help="weight of spin0_tail_penalty: no mass past twice the data's spin-0 chart envelope "
                         "(the base-corner runaway that overflowed the chart, 2026-10-31)")
+    p.add_argument("--fold-weight", type=float, default=0.0,
+                   help="weight of fold_penalty: the free bend's (--mono-bend 0) fold barrier, zero unless "
+                        "1 + 2 q dh/dq < 0.2 (2026-12-16; the continuous replacement for the capped mono basis)")
     p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="censor templates with measured Mf < MF or Mr/Mf < MRMF (log_p_unselected); "
                         "MUST match across bulk/shear/centroid")
@@ -1263,7 +1296,7 @@ def main():
                      tail_weight=a.tail_weight, tail_samples=a.tail_samples, cut_samples=a.cut_samples,
                      m_val=m_val if a.converge else None, check_every=a.check_every,
                      cut=a.template_cut, cov_train=cov_train, cov_val=cov_val,
-                     spin0_tail_weight=a.spin0_tail_weight)
+                     spin0_tail_weight=a.spin0_tail_weight, fold_weight=a.fold_weight)
         mv = m_val[selected(m_val, a.template_cut)] if a.template_cut else m_val
         msg = ""
         if a.template_cut:   # selected fraction: flow vs data, at the val rows' own covariances

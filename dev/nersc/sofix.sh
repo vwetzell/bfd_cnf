@@ -37,7 +37,30 @@ one_solve() {   # gpu tag flow: PQR on the first NT rows (full90k sd0), then flo
     echo "$tag SOLVED $(date)"
 }
 
+sn_solves() {   # gpu tag flow: 2026-11-11 S/N-bin re-solves of the saved PQR (sofix_ana.py SN=1); Mf edges as ch3x.sh
+    local g=$1 tag=$2 fl=$3 out=$O/runs/$2 k nm lo hi
+    BF=(--pop bulgedisc_g2w_1m_desv_fixed --data-dir $D --flow $fl --samples 8192 --alpha 0.5 --chunk 4096
+        --no-zero-arm --support --floor-eps 0 --prefilter-pad 0.3 --prefilter-sample 0 --g 0.02 --window-fd 0.005
+        --window-jacobian full --window-taper 0.05 150 --deconvolve-templates --deconvolve-sigmax
+        --train-data $D/moments_bulgedisc_g2_bdg2w.fits --template-cut 1200 1.5 --n-targets $NT --sel-cache $B/sel_cache --seed 0)
+    for k in sn1:2200:4704 sn2:4704:14111 sn3:14111:90000; do IFS=: read -r nm lo hi <<< "$k"
+        CUDA_VISIBLE_DEVICES=$g python -u bias.py "${BF[@]}" --load-pqr $out/pqr.npz --window-size 2.2 3.5 --window-flux $lo $hi \
+            > $out/solve_${nm}_sd0.log 2>&1 || { echo "$tag $nm FAILED"; return 1; }
+    done
+    echo "$tag SN SOLVED $(date)"
+}
+
 case $1 in
+_sn) unset $(compgen -e | grep -E '^(PMI_|PMIX_|PALS_)')
+   export PATH=~/.conda/envs/bfd_cnf/bin:$PATH XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES=none
+   cd $REPO
+   sn_solves 0 so $F/centroid_n15c_$R.eqx & sleep 30
+   sn_solves 1 mx $F/centroid_n15c_$SRC.eqx & wait ;;
+sn) echo "[sofix] sn start $(date)"   # usage: R=afgraft_twin SRC=afgraft_ctrl NO_CHAIN=1 OUTDIR=twinsolve NT=250000 bash dev/nersc/sofix.sh sn
+   alloc sn 2 01:00:00 srun -n 1 --gpus 2 -c 64 bash "$0" _sn
+   grep -h "SOLVED\|FAILED" $O/logs/salloc_sn.out
+   cd $REPO && SN=1 SOFIX_O=$O JAX_PLATFORMS=cpu ~/.conda/envs/bfd_cnf/bin/python dev/sofix_ana.py > $O/ana_sn.log 2>&1; tail -25 $O/ana_sn.log
+   echo "[sofix] SN DONE $(date)" ;;
 _train) unset $(compgen -e | grep -E '^(PMI_|PMIX_|PALS_)')
    env SEED=7 TPOP=bulgedisc_g2 DT=bdg2w CT=tn15c R=$R SX=$SX $FIX bash $REPO/dev/nersc/train_chain.sh >> $O/logs/train_$R.out 2>&1 ;;
 _solve) unset $(compgen -e | grep -E '^(PMI_|PMIX_|PALS_)')

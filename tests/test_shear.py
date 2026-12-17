@@ -639,3 +639,27 @@ def test_shear_edge0():
     for phi in np.linspace(0.0, np.pi, 5):
         zr, gr = _rot(Z, G, phi)
         assert jnp.max(jnp.abs(lay2.unshear(zr, gr) - _rot(lay2.unshear(Z, G), G, phi)[0])) < 1e-12
+
+
+def test_kinematic_form_radial_tangential():
+    """--shear-kin: physical first-order spin-2 response = 2 rho k(|e|) along e, 2 (rho + |e|^2 delta) across it,
+    for e along any direction (spin-2 covariance), rho squashed by _RHO_MAX (2026-12-16)."""
+    import numpy as np
+    from models.shear import project_to_physics, _RHO_MAX
+    from models.bijections import spin2_bound, spin2_unbound, E_MAX
+    rho0, d0 = -0.4, 0.3
+    coeffs = jnp.zeros(14).at[9].set(rho0).at[10].set(d0)
+    rk = rho0 / np.sqrt(1 + (rho0 / _RHO_MAX) ** 2)
+    for r, th in ((0.05, 0.3), (0.3, 1.1), (0.6, -0.7), (0.9, 2.0)):
+        e1, e2 = r * np.cos(2 * th), r * np.sin(2 * th)
+        w = spin2_bound(jnp.float32(e1), jnp.float32(e2))
+        z = jnp.array([0.0, 0.0, 0.0, w[0], w[1]])
+        Q, _ = project_to_physics(coeffs, z, jnp.zeros(2), 1.0, jnp.zeros(3), jnp.ones(3), False, 2, True)
+        J = jax.jacfwd(lambda ee: jnp.stack(spin2_bound(ee[0], ee[1])))(jnp.array([e1, e2], jnp.float32))
+        de = np.linalg.solve(np.asarray(J), np.asarray(Q[3:5]))          # (2 e-comps, 2 g-comps)
+        c, s = np.cos(2 * th), np.sin(2 * th); Rm = np.array([[c, -s], [s, c]])
+        dloc = Rm.T @ de @ Rm                                               # in the frame where e is along axis 1
+        k = (1 - r ** 2) * (1 - (r / E_MAX) ** 8)
+        np.testing.assert_allclose(dloc[0, 0], 2 * rk * k, rtol=2e-3, atol=1e-5)
+        np.testing.assert_allclose(dloc[1, 1], 2 * (rk + r ** 2 * d0), rtol=2e-3, atol=1e-5)
+        np.testing.assert_allclose([dloc[0, 1], dloc[1, 0]], 0.0, atol=1e-4)

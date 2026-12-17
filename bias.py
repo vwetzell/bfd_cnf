@@ -466,6 +466,9 @@ CATALOGS = {
                                       (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
     "bulgedisc_g2w_1m_desv_psfy6": {a: f"targets_bdg2w_{b}_1m_desv_psfy6" for a, b in
                                       (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
+    # 2026-11-10: psfy6 at render seeds 4, 7 (galaxies + noise of fixeds4/7) -- dev/j0b_local/mx4af/run_psfy6_seeds.sh
+    **{f"bulgedisc_g2w_1m_desv_psfy6s{k}": {a: f"targets_bdg2w_{b}_1m_desv_psfy6s{k}" for a, b in
+                                             (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))} for k in (4, 7)},
     # 2026-10-25: closed loop from the bw32wg_s6 flow with the bdg2w fixed rows' conditions (dev/closed_loop_desv.py)
     "bulgedisc_g2w_1m_desv_closed": {a: f"targets_bdg2w_{b}_1m_desv_closed" for a, b in
                                      (("plus", "g1p02"), ("minus", "g1m02"), ("zero", "g0"))},
@@ -2604,6 +2607,8 @@ def pqr_streamed(flow, m, cov, samples, alpha, seed, sigma_x=None,
                 bad = ~bulk.selected(d_raw, support_cut)
                 if E_CUT is not None:
                     bad = bad | (jnp.hypot(d_raw[..., 2], d_raw[..., 3]) >= E_CUT * d_raw[..., 1])
+                if CONC_CUT is not None:
+                    bad = bad | (d_raw[..., 4] * d_raw[..., 0] < CONC_CUT * d_raw[..., 1] ** 2)
                 n_unsup = n_unsup + bad.sum()   # on device: int() here drained the pipeline per chunk
                 lw = jnp.where(bad, -jnp.inf, lw)
                 if ok_raw is not None:
@@ -2715,7 +2720,7 @@ def pqr_streamed(flow, m, cov, samples, alpha, seed, sigma_x=None,
         print(f"    {n_empty} targets had no draw with any weight; "
               f"they contribute nothing", flush=True)
     if support_cut is not None:
-        print(f"    --template-cut{'' if E_CUT is None else f' + --e-cut {E_CUT}'}: zeroed {int(n_unsup)} draws below the cut "
+        print(f"    --template-cut{'' if E_CUT is None else f' + --e-cut {E_CUT}'}{'' if CONC_CUT is None else f' + --conc-cut {CONC_CUT}'}: zeroed {int(n_unsup)} draws below the cut "
               f"({int(n_unsup) / max(len(m) * samples, 1):.1e} of all)", flush=True)
     if n_fallback:
         # One chunk holds nearly all of this target's weight, so the delete-one
@@ -2847,6 +2852,13 @@ TARGET_JAC = True
 # ponytail: target side only -- flow samples past 0.80 are <~1e-6 of the prior (tail gate), so the selection terms
 #   are left as they are (and their cache key with them); give them the same cut if a flow ever puts mass there.
 E_CUT = None
+# 2026-11-12 (--conc-cut, user: "the same sort of template cut on the concentration"): target draws with concentration
+# Mc Mf / Mr^2 < CONC_CUT get zero prior weight, like --e-cut.  The high-S/N templates (bdg2nw) stop at the point-source
+# value 1.820 (min 1.8035 of 1M); every replayed one-arm R11 spike of bw32afn_bdg2nw_s7 was ONE kernel draw at 1.66-1.76,
+# where the flow's learned wall gives d log p/dg1 ~ 1e5 (FINAL_VALIDATION_RESULTS.md, "High-S/N templates on the final
+# recipe").  Exact where the true prior is 0.  ponytail: target side only, as --e-cut (flow mass below the templates'
+# edge is ~1e-3 of the prior, so the selection terms and their cache key are left as they are).
+CONC_CUT = None
 
 
 def _log_jac(d):
@@ -4295,6 +4307,9 @@ def main():
     p.add_argument("--e-cut", type=float, default=None, metavar="E",
                    help="with --template-cut: target draws with |e| >= E also get zero weight (the templates' |e| "
                         "support plus a margin; the flow is unconstrained past it)")
+    p.add_argument("--conc-cut", type=float, default=None, metavar="C",
+                   help="with --template-cut: target draws with Mc Mf / Mr^2 < C also get zero weight (below the "
+                        "templates' concentration edge; high-S/N bdg2nw: 1.80)")
     p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="the flow's training cut (bulk/shear/centroid --template-cut): target "
                         "draws below it get zero weight (pqr_streamed support_cut)")
@@ -4366,7 +4381,7 @@ def main():
     a.window_taper = a.window_taper if a.window_taper and any(a.window_taper) else None   # "0 0": hard window
     if G_AXIS == 1:
         print("BFD_G_AXIS=2: arms are sheared along g2; every m1 printed below is m2")
-    global WINDOW_JAC, TARGET_JAC, WINDOW_TAPER, WINDOW_TAPER_M0, SEL_LIKELIHOOD, E_CUT, WINDOW_INV
+    global WINDOW_JAC, TARGET_JAC, WINDOW_TAPER, WINDOW_TAPER_M0, SEL_LIKELIHOOD, E_CUT, CONC_CUT, WINDOW_INV
     WINDOW_JAC = a.window_jacobian
     WINDOW_INV = None if a.window_inv is None else tuple(a.window_inv)
     if WINDOW_INV is not None:
@@ -4383,6 +4398,9 @@ def main():
     if a.e_cut is not None and a.template_cut is None:
         raise SystemExit("--e-cut rides on --template-cut's draw mask; give both")
     E_CUT = a.e_cut
+    if a.conc_cut is not None and a.template_cut is None:
+        raise SystemExit("--conc-cut rides on --template-cut's draw mask; give both")
+    CONC_CUT = a.conc_cut
     draw_seed = a.noise_seed + 1000 if a.draw_seed is None else a.draw_seed
 
     if a.compare:

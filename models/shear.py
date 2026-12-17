@@ -162,6 +162,10 @@ _COEFF_MAX = 12.0
 # the nine spin-0 outputs get the larger one, spin-2 keeps 12.
 _COEFF_MAX_SPIN0 = 1e4
 
+# `kinematic=True` (`--shear-kin 1`, 2026-12-16, FINAL_VALIDATION_RESULTS "Kinematic form"): bound on the resolution
+# factor rho.  Templates: |rho| median 0.19, max 1.13 (bdg2w, exact dm_dg).
+_RHO_MAX = 1.5
+
 # Radius of the training shear disc, and the operating point of the bias
 # measurement.  It lives here rather than in shear.py because
 # models/centroid.py needs it too, to normalise its g invariants, and a
@@ -455,7 +459,7 @@ def _edge_factor(z, chart_loc, chart_scale):
     return jnp.clip(1.0 - ratio / POINT_SOURCE, 0.0, 1.0)
 
 
-def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False):
+def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False, kinematic=False):
     """
     Project 14 basis coefficients into the physical Q (5,2) and R (5,2,2) tensors,
     based on the shift defined in response().
@@ -474,6 +478,17 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=Fals
     J0 seed (s7) learned radial ~2(1 - |e|^2) unprompted, the exact-ellipse
     value.  ponytail: first order only; the O(g^2) radial condition at the edge
     couples mu, nu, rho to (A - B E_MAX^2)^2 -- add it if R shows the same leak.
+
+    `kinematic=True` (`--shear-kin 1`, 2026-12-16): the first-order spin-2 response is the EXACT shear kinematics of
+    unweighted second moments (chi' = chi + 2 g (1 - |chi|^2) along chi, + 2 g across it -- true for ANY image, since
+    shear acts as Q -> A Q A^T) times a learned resolution factor.  Slot 9 is rho (bounded by `_RHO_MAX`), slot 10 is
+    delta, and
+        radial     A + B|e|^2 = 2 rho k(|e|),       k = (1 - |e|^2)(1 - (|e|/E_MAX)^8)
+        tangential A - B|e|^2 = 2 (rho + |e|^2 delta)
+    so radial = tangential at e = 0 (isotropy) and the |e| shape is fixed by kinematics; morphology, weight and PSF
+    enter only through rho, delta.  Templates: rho flat in |e| to ~10% (radial) / ~28% (tangential) at |e| 0.6.
+    The (|e|/E_MAX)^8 factor only zeroes the radial velocity at the chart edge (<1% below |e| 0.55), cancelling
+    spin2_bound's 1/(1 - |e|^2/E_MAX^2) stretch.  Excludes `bound`.  Second-order terms (mu, nu, rho_3) stay free.
 
     `edge0=2` (`--shear-edge0 2`, 2026-11-07, RESULTS 5.21): NO taper at all.  With --deconvolve-templates the flow is the
     NOISY-template density, whose transport is the posterior-mean velocity E[u(Y) | X] (TEMPLATE_NOISE_DOUBLE_COUNT Lemma 2),
@@ -521,7 +536,12 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=Fals
     s = _edge_factor(z, chart_loc, chart_scale)
     # edge0: the taper on the e-independent part of A only (see the docstring); otherwise one outer s on Q and R below.
     sA = s if edge0 == 1 else 1.0
-    if bound:
+    if kinematic:
+        r2 = e1 * e1 + e2 * e2
+        rk = sA * A * jax.lax.rsqrt(1.0 + (A / _RHO_MAX) ** 2)
+        kf = (1.0 - r2) * (1.0 - (r2 / E_MAX ** 2) ** 4)
+        A, B = rk * (kf + 1.0) + r2 * B, -rk * (1.0 + r2 ** 3 * (1.0 - r2) / E_MAX ** 8) - B
+    elif bound:
         r2 = e1 * e1 + e2 * e2
         A = sA * A * (1.0 - r2 / E_MAX ** 2) - B * r2
     else:
@@ -552,9 +572,9 @@ def project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=Fals
     return s * Q, s * R
 
 
-def response(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False):
+def response(coeffs, z, g, e_scale, chart_loc, chart_scale, bound=False, edge0=False, kinematic=False):
     """The equivariant second-order response of `z` to `g`."""
-    Q, R = project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound, edge0)
+    Q, R = project_to_physics(coeffs, z, g, e_scale, chart_loc, chart_scale, bound, edge0, kinematic)
     return z + Q @ g + 0.5 * jnp.einsum("ijk,j,k->i", R, g, g)
 
 
@@ -584,14 +604,18 @@ class ShearResponse(AbstractBijection):
     bound: bool = eqx.field(static=True, default=False)
     # `project_to_physics`'s edge0: 0 the outer point-source taper, 1 on the e-independent terms only, 2 none.  Static.
     edge0: int = eqx.field(static=True, default=0)
+    # `project_to_physics`'s kinematic form (2026-12-16).  Static.
+    kinematic: bool = eqx.field(static=True, default=False)
 
     def __init__(self, key, nn_width=128, nn_depth=3, activation=jnn.silu,
                  cond_dim=2, e_scale=1.0, u_mean=None, u_white=None,
-                 chart_loc=None, chart_scale=None, u_box=None, split_qr=False, edge0=False):
+                 chart_loc=None, chart_scale=None, u_box=None, split_qr=False, edge0=False, kinematic=False):
         self.coeffs = _Coeffs(key, nn_width, nn_depth, activation,
                               u_mean=u_mean, u_white=u_white, u_box=u_box, split_qr=split_qr)
         self.bound = u_box is not None
         self.edge0 = int(edge0)
+        self.kinematic = bool(kinematic)
+        assert not (self.kinematic and self.bound), "kinematic excludes shear-bound"
         self.e_scale = non_trainable(jnp.asarray(e_scale))
         # Defaults match `RawMomentStandardize`'s own (mean 0, std 1), so an
         # ad-hoc layer stays consistent with an ad-hoc chart.
@@ -611,7 +635,7 @@ class ShearResponse(AbstractBijection):
         g = condition[:2]
         f, a, b, q, _ = _invariants(x)
         return response(self.coeffs(f, a, b, q), x, g, unwrap(self.e_scale),
-                        unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0)
+                        unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0, self.kinematic)
 
     def response_tensors(self, x):
         """`(Q, R)` at `x`: `unshear`'s own first and second g-derivatives.
@@ -625,7 +649,7 @@ class ShearResponse(AbstractBijection):
         f, a, b, q, _ = _invariants(x)
         return project_to_physics(
             self.coeffs(f, a, b, q), x, jnp.zeros(2), unwrap(self.e_scale),
-            unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0)
+            unwrap(self.chart_loc), unwrap(self.chart_scale), self.bound, self.edge0, self.kinematic)
 
     def shear(self, y, condition):
         """Invert `unshear` in closed form, by inverting its g-series.

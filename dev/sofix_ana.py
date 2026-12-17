@@ -17,6 +17,8 @@ import final_analysis_ch3 as F  # noqa: E402
 B = F.B
 O = os.environ.get("SOFIX_O", os.path.expandvars("$SCRATCH/bfd_cnf_desv/sofix"))
 WINS = {"full90k": ((2.2, 3.5), (2200.0, 90000.0)), "floor26": ((2.6, 3.5), (2200.0, 90000.0))}
+if os.environ.get("SN"):   # 2026-11-11: + the S/N bins (sofix.sh sn), paired so - mx per bin
+    WINS.update({w: F.WIN[w] for w in ("sn1", "sn2", "sn3")})
 B.G_AXIS = 0
 NB = 200
 cat = F.catalog("fixed")
@@ -40,7 +42,7 @@ ok = lambda d: F.finite(d)
 common = np.array(sorted(set(i_so[ok(d_so)]) & set(i_mx[ok(d_mx)])))
 D = {"so": F.restrict(i_so, d_so, common), "mx": F.restrict(i_mx, d_mx, common)}
 T = {"so": t_so, "mx": t_mx}
-sel = {w: F.selmask(cat, common, "full90k") if w == "full90k" else
+sel = {w: F.selmask(cat, common, w) if w == "full90k" or w.startswith("sn") else
        tuple(B.window_mask(cat[k][common], *WINS[w]) for k in F.ARMS) for w in WINS}
 F.taper("full90k")
 m1 = lambda f, w, c=None: float(F.solve(D[f], sel[w] if c is None else tuple(c * s for s in sel[w]), (0, 0), T[f][w], F.G2)[0])
@@ -62,6 +64,9 @@ for (f, w), v in vals.items():
 print(f"so - mx (full90k): {1e3 * d_full[0]:+.3f} +- {1e3 * d_full[1]:.3f} e-3")
 print(f"floor shift (floor 2.6 - full90k): mx {1e3 * fl_mx[0]:+.3f} +- {1e3 * fl_mx[1]:.3f}   so {1e3 * fl_so[0]:+.3f} +- {1e3 * fl_so[1]:.3f}"
       f"   so - mx {1e3 * dd[0]:+.3f} +- {1e3 * dd[1]:.3f} e-3")
+for w in [w for w in WINS if w.startswith("sn")]:
+    dw = q(lambda v: v["so", w] - v["mx", w])
+    print(f"so - mx ({w}): {1e3 * dw[0]:+.3f} +- {1e3 * dw[1]:.3f} e-3   (mx {1e3 * vals['mx', w]:+.3f}, so {1e3 * vals['so', w]:+.3f})")
 v_a = d_full[0] > 2 * d_full[1]
 v_b = abs(fl_so[0]) < abs(fl_mx[0]) and (abs(fl_mx[0]) - abs(fl_so[0])) > 2 * dd[1]
 print(f"RULE: (a) so - mx > 0 at >= 2 sigma: {'YES' if v_a else 'NO'};  (b) floor shift shrinks by >= 2 sigma: {'YES' if v_b else 'NO'}"
