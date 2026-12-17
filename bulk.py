@@ -989,8 +989,8 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
     # `m_val` given: train to convergence on it (`train_loop.fit`: constant LR,
     # reduce-on-plateau, stop on a paired held-out test); `steps` is then unused.
     converge = m_val is not None
-    opt = optax.chain(optax.clip_by_global_norm(1.0),
-                      optax.adam(lr if converge else optax.cosine_decay_schedule(lr, steps)))
+    opt = train_loop.guard(optax.chain(optax.clip_by_global_norm(1.0),
+                      optax.adam(lr if converge else optax.cosine_decay_schedule(lr, steps))))
     params, static = eqx.partition(flow, _trainable(flow, freeze_chart=bool(jac_weight)))
     state = opt.init(params)
     data = jnp.asarray(m_train)

@@ -39,6 +39,27 @@ def wilcoxon_z(d):
     return float((rk[d > 0].sum() - n * (n + 1) / 4) / np.sqrt(var))
 
 
+SKIP_BUDGET = 10   # non-finite steps a run may skip before it fails (a stray is survived; a systematic fault is not)
+
+
+def guard(opt, max_consecutive=10):
+    """`opt` with every step whose gradients are non-finite skipped: zero update, inner optimiser state kept
+    (optax.apply_if_finite).  A finite step's update passes through unchanged, so a healthy run is untouched.
+    More than `max_consecutive` bad steps in a row let the NaN through, so a persistent fault still fails loudly;
+    `fit` reads the total from the carry and fails the run past SKIP_BUDGET (2026-12-17: fb5 s7's shear stage went
+    NaN at step ~62.5k on one step; its replay on the same GPU type converged)."""
+    import optax
+    return optax.apply_if_finite(opt, max_consecutive)
+
+
+def skipped_steps(carry):
+    """Total steps skipped by every `guard`ed optimiser state inside `carry`."""
+    import jax, optax
+    st = [x for x in jax.tree.leaves(carry, is_leaf=lambda x: isinstance(x, optax.ApplyIfFiniteState))
+          if isinstance(x, optax.ApplyIfFiniteState)]
+    return int(sum(int(s.total_notfinite) for s in st))
+
+
 def fit(run_chunk, carry, params_of, val_fn, *, chunk=500, check_every=5000,
         warmup=2000, patience=2, factor=0.3, n_decays=3, max_steps=3_000_000,
         min_steps=0, report=None, on_check=None, state_out=None):
@@ -65,6 +86,11 @@ def fit(run_chunk, carry, params_of, val_fn, *, chunk=500, check_every=5000,
             step += chunk
             if report:
                 report(step - 1, aux)
+        n_skip = skipped_steps(carry)
+        if n_skip:
+            print(f"guard: {n_skip} non-finite steps skipped by step {step}", flush=True)
+        if n_skip > SKIP_BUDGET:
+            raise RuntimeError(f"guard: {n_skip} non-finite steps skipped by step {step} (budget {SKIP_BUDGET})")
         p = params_of(carry)
         if on_check:
             on_check(step, p)

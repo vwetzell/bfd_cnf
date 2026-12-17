@@ -1293,7 +1293,7 @@ def train_sigmax(flow, m0, truth, sigma_x, key, steps=6000, batch=8192, lr=3e-3,
         heads = tuple(heads)
         del pairs
     params, static = eqx.partition((flow, heads), (_sigmax_trainable(flow), False))   # heads frozen
-    opt = _order2_split_opt(opt, params)
+    opt = train_loop.guard(_order2_split_opt(opt, params))
     state = opt.init(params)
     n_grid = len(grid)
 

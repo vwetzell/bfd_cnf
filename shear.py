@@ -618,8 +618,8 @@ def train(flow, data, key, steps=6000, batch=1024, lr=3e-3, bulk_frozen=True,
     # `val_set` given: train to convergence on it (`train_loop.fit`); `steps` unused.
     # `converge=False` with a `val_set`: fixed cosine schedule, held-out terms only logged.
     converge = val_set is not None if converge is None else converge
-    opt = optax.chain(optax.clip_by_global_norm(1.0),
-                      optax.adam(lr if converge else optax.cosine_decay_schedule(lr, steps)))
+    opt = train_loop.guard(optax.chain(optax.clip_by_global_norm(1.0),
+                      optax.adam(lr if converge else optax.cosine_decay_schedule(lr, steps))))
     # `deriv_gls`: the DerivCov head trains alongside the shear layer and is dropped on return.
     head = DerivCov(jr.fold_in(key, 77), np.asarray(m), np.asarray(q), cut) if deriv_gls and deriv_weight else None
     # `deriv_gls2` (2026-11-02): the same for the R part, its own order-2 head.
@@ -809,9 +809,17 @@ def train(flow, data, key, steps=6000, batch=1024, lr=3e-3, bulk_frozen=True,
                 nll_ = S_vx * nll_ - (1.0 - S_vx) * bulk.log_p_unselected(
                     model, jr.key(98), 65536, cut, t_v, c_ref, condition=sample_g(jr.key(97), 65536, g_max))
             if not deriv_weight:
-                return nll_, jnp.zeros_like(nll_), jnp.zeros_like(nll_), jnp.zeros(())
+                return nll_, jnp.zeros_like(nll_), jnp.zeros_like(nll_), jnp.zeros(()), jnp.zeros(4)
             layer, chart = _shear_layer(model), _chart(model)
             qq, rr = jax.vmap(dm_dg, in_axes=(None, 0, None))(layer, vm, chart)
+            # 2026-12-17: the GLS heads' log-precision above their init (d0), max and 99.9th pct over the kept val
+            # templates -- the measurement behind a principled cap (the free exp(net + d0) has no ceiling).
+            def lp_(hd):
+                if hd is None:
+                    return jnp.zeros(2)
+                ex = jnp.log(jnp.diagonal(hd(vm)[0], axis1=1, axis2=2)) - jnp.asarray(hd.d0)
+                ex = jnp.where(sel_m[:, None], ex, -jnp.inf).max(1)
+                return jnp.stack([ex.max(), jnp.nanpercentile(jnp.where(sel_m, ex, jnp.nan), 99.9)])
             sc = _scale(vm)[:, None, :]
             # held-out spin-2 response amplitude: mean d(M1/Mr)/dg1, layer / templates - 1
             de1 = lambda d: jnp.where(sel_m, (d[:, 0, 2] - vm[:, 2] / vm[:, 1] * d[:, 0, 1]) / vm[:, 1], 0.0)
@@ -821,17 +829,19 @@ def train(flow, data, key, steps=6000, batch=1024, lr=3e-3, bulk_frozen=True,
             return (nll_, jnp.where(sel_m, deriv_weight * tq_, 0.0),
                     jnp.where(sel_m, deriv_weight * (gls_r_term(head2_, rr, vr, sc, vm, logdet=False) if head2_ is not None
                                                      else jnp.mean(((rr - vr) / sc / nr) ** 2, axis=(1, 2))), 0.0),
-                    jnp.sum(de1(qq)) / jnp.sum(de1(vq)) - 1)
+                    jnp.sum(de1(qq)) / jnp.sum(de1(vq)) - 1, jnp.concatenate([lp_(head_), lp_(head2_)]))
 
         n_check = [0]
 
         def val_fn(p):
-            nll_, tq, tr, re1 = (np.asarray(x, np.float64) for x in val_terms(p))
+            nll_, tq, tr, re1, hlp = (np.asarray(x, np.float64) for x in val_terms(p))
             n_check[0] += 1
             w = lambda x: np.mean(np.clip(x, *np.percentile(x, [0.1, 99.9])))
             print(f"val terms #{n_check[0]}: nll mean {nll_.mean():.4f} median {np.median(nll_):.4f} "
                   f"wins {w(nll_):.4f} max {nll_.max():.1f} | dm/dg {tq.mean():.2f} (wins {w(tq):.2f}) | "
-                  f"d2m/dg2 {tr.mean():.2f} (wins {w(tr):.2f}) | spin-2 response {float(re1) * 1e3:+.2f}e-3", flush=True)
+                  f"d2m/dg2 {tr.mean():.2f} (wins {w(tr):.2f}) | spin-2 response {float(re1) * 1e3:+.2f}e-3 | "
+                  f"GLS log-precision over init, Q head max {hlp[0]:.2f} p99.9 {hlp[1]:.2f}, R head max {hlp[2]:.2f} "
+                  f"p99.9 {hlp[3]:.2f}", flush=True)
             if ckpt:
                 eqx.tree_serialise_leaves(f"{ckpt}_{n_check[0]:03d}.eqx", eqx.combine(p, static)[0])
             return {"total": nll_ + tq + tr, "nod2": nll_ + tq, "dm": tq}[stop_on]
