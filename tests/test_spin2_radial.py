@@ -319,3 +319,36 @@ def test_fold_penalty_removes_a_fold():
     for i in range(300):
         u, st = opt.update(g(params, jr.key(i)), st, params); params = eqx.apply_updates(params, u)
     assert float(bulk.fold_penalty(eqx.combine(params, static), jr.key(999), m[:1024])) < 1e-3 * p0
+
+
+# --- fold barrier at noise-perturbed template moments (2026-12-17) -----------------------------------------------
+
+def test_unpack_cov_matches_bfd_packing():
+    import bulk
+    A = np.random.default_rng(2).normal(size=(5, 5)); C = A @ A.T
+    packed = jnp.asarray(C[np.triu_indices(5)])
+    np.testing.assert_allclose(np.asarray(bulk.unpack_cov(packed)), C, rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(bulk.unpack_cov(jnp.stack([packed, 2 * packed])))[1], 2 * C, rtol=1e-12)
+
+
+def test_fold_noise_finite_grad_with_unphysical_draws():
+    """Noise big enough to push many rows unphysical (Mr <= 0): the penalty and its gradient stay finite."""
+    import bulk
+    f, m = _free_flow(8.0)
+    n = 1024
+    cov = jnp.tile(jnp.asarray(np.diag([1.0, 1.0, 1.0, 1.0, 1.0])[np.triu_indices(5)]), (n, 1)) * (m[:n, 1:2] ** 2)
+    params, static = eqx.partition(f, eqx.is_inexact_array)
+    val, g = jax.value_and_grad(lambda p: bulk.fold_penalty(eqx.combine(p, static), jr.key(3), m[:n],
+                                                            cov_batch=cov, noise=1.0))(params)
+    assert np.isfinite(float(val)) and float(val) > 0.0
+    assert all(np.all(np.isfinite(np.asarray(x))) for x in jax.tree.leaves(g))
+
+
+def test_fold_noise_draw_has_the_template_covariance():
+    """The perturbation is N(0, noise C_i): check its sample covariance through the same unpack + Cholesky."""
+    import bulk
+    A = np.random.default_rng(4).normal(size=(5, 5)); C = A @ A.T + 5 * np.eye(5)
+    Lc = jnp.linalg.cholesky(bulk.unpack_cov(jnp.asarray(C[np.triu_indices(5)])))
+    z = jr.normal(jr.key(0), (200000, 5))
+    d = np.asarray(jnp.sqrt(13.94) * z @ Lc.T)
+    np.testing.assert_allclose(np.cov(d.T), 13.94 * C, rtol=0.02, atol=0.02 * 13.94 * np.abs(C).max())

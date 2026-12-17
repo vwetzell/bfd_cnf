@@ -86,17 +86,17 @@ nvidia-smi -L; echo "=== bulk $r $(date)"
 if [ -n "$PURE" ]; then
 JW="--jac-weight 0"
 [ -f $F/bulk_$r.eqx ] || { python -u bulk.py train --data $M --flow $F/bulk_$r.eqx $CUT --converge --batch 16384 --lr 3e-3 \
-    --tail-weight 1.0 --ema 0.9995 --seed $s --bulk-width 32 --mono-bend ${MB:-0} --fold-weight ${FW:-0} --spin0-tail-weight ${S0T:-0} > $L/bulk_$r.log 2>&1 && gate bulk $F/bulk_$r.eqx; } || die bulk_$r
+    --tail-weight 1.0 --ema 0.9995 --seed $s --bulk-width 32 --mono-bend ${MB:-0} --fold-weight ${FW:-0} --fold-noise ${FN:-0} --spin0-tail-weight ${S0T:-0} > $L/bulk_$r.log 2>&1 && gate bulk $F/bulk_$r.eqx; } || die bulk_$r
 echo "$r bulk (pure): $(grep -h 'CONVERGED\|kept rows\|net sizes' $L/bulk_$r.log | tr '\n' ' ') $(date)"
 else
 JW="--jac-weight 5.0"
 [ -f $F/bulk_base_$r.eqx ] || python -u bulk.py train --data $M --flow $F/bulk_base_$r.eqx --converge $CUT \
-    --batch 16384 --lr 3e-3 --tail-weight 1.0 --ema 0.9995 --seed $s --mono-bend ${MB:-0} --fold-weight ${FW:-0} --spin0-tail-weight ${S0T:-0} \
+    --batch 16384 --lr 3e-3 --tail-weight 1.0 --ema 0.9995 --seed $s --mono-bend ${MB:-0} --fold-weight ${FW:-0} --fold-noise ${FN:-0} --spin0-tail-weight ${S0T:-0} \
     > $L/bulk_base_$r.log 2>&1 || die bulk_base_$r
 gate bulk $F/bulk_base_$r.eqx || echo "bulk_base_$r tail gate FAIL (chart constants only; continuing as x6r)"
 [ -f $F/bulk_$r.eqx ] || { python -u bulk.py train --data $M --flow $F/bulk_$r.eqx --chart-from $F/bulk_base_$r.eqx $CUT \
     --jac-weight ${BJW:-5.0} --tail-weight 1.0 --converge --batch 16384 --lr 3e-3 --ema 0.9995 --seed $s --bulk-width 32 \
-    --mono-bend ${MB:-0} --fold-weight ${FW:-0} --spin0-tail-weight ${S0T:-0} > $L/bulk_$r.log 2>&1 && gate bulk $F/bulk_$r.eqx; } || die bulk_$r
+    --mono-bend ${MB:-0} --fold-weight ${FW:-0} --fold-noise ${FN:-0} --spin0-tail-weight ${S0T:-0} > $L/bulk_$r.log 2>&1 && gate bulk $F/bulk_$r.eqx; } || die bulk_$r
 echo "$r bulk: $(grep -h 'CONVERGED\|kept rows\|net sizes' $L/bulk_base_$r.log $L/bulk_$r.log | tr '\n' ' ') $(date)"
 fi
 [ -f $F/shear_$r.eqx ] || { python -u shear.py train --data $M --flow $F/shear_$r.eqx --init $F/bulk_$r.eqx $CUT $JW \

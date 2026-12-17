@@ -932,7 +932,16 @@ def spin0_tail_penalty(model, key, n, u_max):
     return jnp.mean(jnp.sum(jnp.log(jnp.maximum(jnp.abs(y[:, :3]), u_max) / u_max), 1))
 
 
-def fold_penalty(model, key, m_batch, tau=0.2, e_spread=(0.5, 3.0)):
+_TRIU5 = np.triu_indices(5)
+
+
+def unpack_cov(c):
+    """(..., 15) packed bfd upper-triangle covariances -> (..., 5, 5)."""
+    C = jnp.zeros(c.shape[:-1] + (5, 5), c.dtype).at[..., _TRIU5[0], _TRIU5[1]].set(c)
+    return C + jnp.swapaxes(C, -1, -2) - C * jnp.eye(5, dtype=c.dtype)
+
+
+def fold_penalty(model, key, m_batch, tau=0.2, e_spread=(0.5, 3.0), cov_batch=None, noise=0.0):
     """mean relu(tau - (1 + 2 q dh/dq))^2 at the free bend (2026-12-16): the bend's fold barrier.
 
     The free bend (mono_bend=0, s = exp(h(spin0, log1p q)), `Spin2CouplingLayer`) is a plain continuous stretch of |e|
@@ -942,11 +951,20 @@ def fold_penalty(model, key, m_batch, tau=0.2, e_spread=(0.5, 3.0)):
     only pushes back where it would come within `tau` of folding, so it is exactly zero on any map that stays clear
     of the fold: it does not shape the bend anywhere else.  Evaluated at the training batch with |e| spread by a random
     factor in `e_spread`, so the barrier also holds past the templates, where noisy targets' draws land (the 5.10
-    folds were on targets' own observed moments); spin-0 is untouched, and points are stop-gradient-ed."""
+    folds were on targets' own observed moments); points are stop-gradient-ed.
+    2026-12-17 (fb4: 3 of 4 bulks folded at fixed targets' faint, high-|e| moments PAST the templates in Mc/Mr and
+    Mr/Mf, which an |e|-only spread never reaches): with `noise` > 0 each point first gets a draw of N(0, noise C_i),
+    C_i the template's own measured covariance (`cov_batch`, packed), so all five moments wander as far as a target's
+    do (DES targets: C = 13.94 C_template exactly).  Rows the draw leaves unphysical give non-finite mono: masked."""
     flow_layers = model.bijection.bijection.bijections
     L = next(b for b in flow_layers if isinstance(b, EquivariantAutoregressiveLayer) and b.spin2.bend)
     k = [i for i, b in enumerate(flow_layers) if b is L][0]
-    f = jr.uniform(key, (m_batch.shape[0], 1), minval=e_spread[0], maxval=e_spread[1])
+    kf, kn = jr.split(key)
+    m0 = jax.lax.stop_gradient(m_batch)
+    if noise:
+        Lc = jnp.linalg.cholesky(unpack_cov(cov_batch.astype(m_batch.dtype)))
+        m_batch = m_batch + jnp.sqrt(noise) * jnp.einsum("nij,nj->ni", Lc, jr.normal(kn, m_batch.shape, m_batch.dtype))
+    f = jr.uniform(kf, (m_batch.shape[0], 1), minval=e_spread[0], maxval=e_spread[1])
     x = jax.lax.stop_gradient(m_batch.at[:, 2:4].multiply(f))
     def one(v):
         for b in flow_layers[:k]:
@@ -954,14 +972,18 @@ def fold_penalty(model, key, m_batch, tau=0.2, e_spread=(0.5, 3.0)):
         v = L.spin0.transform(v)
         q = v[3] ** 2 + v[4] ** 2
         return 1.0 + 2.0 * q * jax.grad(lambda t: L.spin2._h(v, t))(q)
-    mono = jax.vmap(one)(x)
-    return jnp.mean(jnp.where(jnp.isfinite(mono), jax.nn.relu(tau - mono) ** 2, 0.0))
+    # A non-finite row poisons the gradient even under a masking `where` (0 * nan), so rows a stop-gradient probe
+    # finds non-finite are swapped for their own unperturbed template point before the differentiated pass, and
+    # then masked out.
+    ok = jnp.isfinite(jax.lax.stop_gradient(jax.vmap(one)(x)))
+    mono = jax.vmap(one)(jnp.where(ok[:, None], x, m0))
+    return jnp.mean(jnp.where(ok & jnp.isfinite(mono), jax.nn.relu(tau - mono) ** 2, 0.0))
 
 
 def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
           ema=0.0, self_jac_weight=0.0, self_jac_samples=512, m_val=None,
           check_every=5000, tail_weight=0.0, tail_samples=1024, cut=None, cut_samples=4096,
-          cov_train=None, cov_val=None, spin0_tail_weight=0.0, fold_weight=0.0):
+          cov_train=None, cov_val=None, spin0_tail_weight=0.0, fold_weight=0.0, fold_noise=0.0):
     # The power-law flux gives log10(Mf) a long tail, so an outlier batch can blow
     # the NLL up mid-training and never recover -- clip, then decay the step size.
     # `m_val` given: train to convergence on it (`train_loop.fit`: constant LR,
@@ -989,6 +1011,10 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
     # last iterate (per-step nll swings +-0.5 at batch 1024, so the final
     # iterate is one noisy draw -- see [[health-gate-every-stage-and-track-jobs]]).
     ema_params = params
+
+    if fold_noise:
+        assert fold_weight and cov_train is not None, "--fold-noise needs --fold-weight and the templates' covariances"
+        cov_fold = jnp.asarray(cov_train, jnp.float32)
 
     def step(params, state, idx, key, mult):
         def loss_fn(p):
@@ -1094,7 +1120,8 @@ def train(flow, m_train, key, steps=4000, batch=1024, lr=1e-3, jac_weight=0.0,
             if spin0_tail_weight:
                 loss = loss + spin0_tail_weight * spin0_tail_penalty(model, jr.fold_in(key, 4), tail_samples, u_max)
             if fold_weight:
-                loss = loss + fold_weight * fold_penalty(model, jr.fold_in(key, 5), data[idx])
+                loss = loss + fold_weight * fold_penalty(model, jr.fold_in(key, 5), data[idx],
+                                                         cov_batch=cov_fold[idx] if fold_noise else None, noise=fold_noise)
             return loss, nll
         (loss, nll), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
         updates, state = opt.update(grads, state, params)
@@ -1242,6 +1269,9 @@ def main():
     p.add_argument("--fold-weight", type=float, default=0.0,
                    help="weight of fold_penalty: the free bend's (--mono-bend 0) fold barrier, zero unless "
                         "1 + 2 q dh/dq < 0.2 (2026-12-16; the continuous replacement for the capped mono basis)")
+    p.add_argument("--fold-noise", type=float, default=0.0,
+                   help="fold barrier points get N(0, FOLD_NOISE x the template's own covariance) noise first, so the "
+                        "barrier covers where noisy targets' moments land (2026-12-17; DES targets: 13.94)")
     p.add_argument("--template-cut", type=float, nargs=2, default=[1200.0, 1.5], metavar=("MF", "MRMF"),
                    help="censor templates with measured Mf < MF or Mr/Mf < MRMF (log_p_unselected); "
                         "MUST match across bulk/shear/centroid")
@@ -1296,7 +1326,7 @@ def main():
                      tail_weight=a.tail_weight, tail_samples=a.tail_samples, cut_samples=a.cut_samples,
                      m_val=m_val if a.converge else None, check_every=a.check_every,
                      cut=a.template_cut, cov_train=cov_train, cov_val=cov_val,
-                     spin0_tail_weight=a.spin0_tail_weight, fold_weight=a.fold_weight)
+                     spin0_tail_weight=a.spin0_tail_weight, fold_weight=a.fold_weight, fold_noise=a.fold_noise)
         mv = m_val[selected(m_val, a.template_cut)] if a.template_cut else m_val
         msg = ""
         if a.template_cut:   # selected fraction: flow vs data, at the val rows' own covariances
