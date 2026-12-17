@@ -1,68 +1,37 @@
-"""Is Mr/Mf ~3.0-3.3, Mc/Mr ~6.0-6.2 a genuine fold of the TRUE two-Gaussian
-moment map, or only an artifact of the trained flow?
+"""Fold gate for free-bend flows (2026-12-17, fb4 pre-agreed TRAIN rule; dev/j0b_local/freebend/checks.py's 'folds' part).
 
-Checkable exactly on gauss2: invert real (noisy, in-population) training
-moments in that band back to theta via truth.analytic.theta_of_m_batch, then
-look at the analytic forward Jacobian d(moments)/d(theta) there. A genuine
-fold shows up as a small singular value / large condition number -- the map
-is close to non-invertible independent of any flow. If the analytic Jacobian
-is well-conditioned throughout the band, the fold is a flow-only artifact.
-
-Run: python dev/fold_check.py
-"""
+usage: python dev/fold_check.py SHEAR_FLOW TEMPLATES TARGETS.fits [TARGETS.fits ...]
+The bend's 1 + 2 q dh/dq and log P (g = 0) at every target's OBSERVED moments.  PASS iff no point has mono <= 0 and no
+log P is non-finite above the template cut (1200, 1.5) (below it are unphysical noisy moments, Mr <= 0 or Mc <= 0, outside
+the chart's domain; the prior is never used there).  Prints one 'fold gate ... PASS|FAIL' line."""
 import sys
-
-import jax
-import jax.numpy as jnp
-import numpy as np
-
 sys.path.insert(0, ".")
-import truth  # noqa: E402
-import shear  # noqa: E402
+import numpy as np, jax, jax.numpy as jnp, fitsio
+import bulk
+from models.bijections import EquivariantAutoregressiveLayer
 
-BAND_RATIO = (3.0, 3.3)
-BAND_CONC = (6.0, 6.2)
-DATA = "../bfd_cnf_imsims/data/moments_gauss2_fwd_g2v3d.fits"
-
-
-def main():
-    m = np.asarray(shear.load(DATA)[0], dtype=np.float64)
-    ratio, conc = m[:, 1] / m[:, 0], m[:, 4] / m[:, 1]
-    in_band = ((ratio > BAND_RATIO[0]) & (ratio < BAND_RATIO[1])
-              & (conc > BAND_CONC[0]) & (conc < BAND_CONC[1]))
-    out_band = ~in_band
-    print(f"{in_band.sum()} templates in band, {out_band.sum()} outside")
-
-    def one(theta):
-        J = jax.jacfwd(lambda t: truth.analytic.moments(t))(theta)
-        return jnp.linalg.svd(J, compute_uv=False)
-
-    batched = jax.jit(jax.vmap(one))
-
-    def jac_singvals(m_batch, chunk=512):
-        th, resid = truth.analytic.theta_of_m_batch(jnp.asarray(m_batch))
-        ok = np.asarray(resid) < 1e-8
-        sv = np.concatenate([
-            np.asarray(batched(th[i:i + chunk]))
-            for i in range(0, len(th), chunk)])
-        return sv, ok
-
-    rng = np.random.default_rng(0)
-    idx_in = np.where(in_band)[0]
-    idx_out = rng.choice(np.where(out_band)[0], size=min(5000, out_band.sum()),
-                         replace=False)
-
-    for name, idx in [("IN BAND (leader locus)", idx_in),
-                      ("OUTSIDE BAND (control)", idx_out)]:
-        sv, ok = jac_singvals(m[idx])
-        sv, cond = sv[ok], sv[ok, 0] / sv[ok, -1]
-        print(f"\n{name}: {ok.sum()}/{len(idx)} Newton-converged")
-        print(f"  smallest singular value: p1={np.percentile(sv[:, -1], 1):.4g} "
-              f"p50={np.percentile(sv[:, -1], 50):.4g} "
-              f"p99={np.percentile(sv[:, -1], 99):.4g}")
-        print(f"  condition number: p50={np.percentile(cond, 50):.4g} "
-              f"p99={np.percentile(cond, 99):.4g} max={cond.max():.4g}")
+fpath, tpl, tgts = sys.argv[1], sys.argv[2], sys.argv[3:]
+m_tr = bulk._split(bulk.load_moments(tpl))[0]
+fl = bulk.load_flow(fpath, m_tr, key=jax.random.key(0), **{**bulk.net_kw(fpath), "shear": True})
+ch = fl.bijection.bijection.bijections
+k = [i for i, b in enumerate(ch) if isinstance(b, EquivariantAutoregressiveLayer) and b.spin2.bend][0]; Lb = ch[k]
 
 
-if __name__ == "__main__":
-    main()
+def mono(v):
+    for b in ch[:k]:
+        v = b.transform(v, jnp.zeros(2)) if b.cond_shape else b.transform(v)
+    v = Lb.spin0.transform(v); q = v[3] ** 2 + v[4] ** 2
+    return 1.0 + 2.0 * q * jax.grad(lambda t: Lb.spin2._h(v, t))(q)
+
+
+fm = jax.jit(jax.vmap(mono)); fp = jax.jit(jax.vmap(lambda v: fl.log_prob(v, condition=jnp.zeros(2))))
+X = np.concatenate([np.asarray(fitsio.read(t, columns=["moments"])["moments"], np.float64) for t in tgts])
+mo, lp = [], []
+for a in range(0, len(X), 16384):
+    xb = jnp.asarray(X[a:a + 16384], jnp.float32); mo.append(np.asarray(fm(xb))); lp.append(np.asarray(fp(xb)))
+mo, lp = np.concatenate(mo), np.concatenate(lp)
+sel = bulk.selected(X, (1200.0, 1.5))
+nf, nnf = int(np.sum(mo <= 0)), int(np.sum(~np.isfinite(lp) & sel))
+ok = nf == 0 and nnf == 0
+print(f"fold gate {fpath}: {len(X):,} target points  n mono<=0 {nf}  frac mono<0.1 {np.mean(mo < 0.1):.2e}  "
+      f"n non-finite logP above cut {nnf} (all rows {int(np.sum(~np.isfinite(lp)))})  min mono {np.nanmin(mo):.3f}  -> {'PASS' if ok else 'FAIL'}", flush=True)
